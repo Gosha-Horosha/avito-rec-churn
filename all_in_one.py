@@ -706,13 +706,16 @@ def stage_features(requests: pl.DataFrame, candidates_path: Path = CANDIDATES,
 # ============================== STAGE 4: TRAIN RANKER ==============================
 
 def stage_train(requests: pl.DataFrame, features_path: Path = FEATURES,
-                val_frac: float = 0.2, split: str = "random") -> None:
+                val_frac: float = 0.2, split: str = "random", max_requests: int = 0) -> None:
     """CatBoost ranker. Таргет: ftm@24h после anchor. Сплит по request_id:
     random или time (последние val_frac по времени — честнее для temporальных данных)."""
     import numpy as np
     from catboost import CatBoostRanker, Pool
 
     ARTIFACTS_DIR.mkdir(exist_ok=True)
+    if max_requests and requests.height > max_requests:
+        requests = requests.sample(max_requests, seed=42)
+        print(f"train subsample: {requests.height:,} requests", flush=True)
     req_ids = requests["request_id"].to_list()
 
     feats = (pl.scan_parquet(str(features_path))
@@ -847,7 +850,7 @@ def stage_train_pseudo(n_users: int = 200_000, n_anchors: int = 2_000_000,
     print(f"pseudo requests: {pseudo.height:,} -> {PSEUDO_REQUESTS}", flush=True)
     stage_candidates(pseudo, out=PSEUDO_CANDIDATES)
     stage_features(pseudo, PSEUDO_CANDIDATES, PSEUDO_FEATURES, PSEUDO_HIST_REQ)
-    stage_train(pseudo, PSEUDO_FEATURES, val_frac=val_frac, split="time")
+    stage_train(pseudo, PSEUDO_FEATURES, val_frac=val_frac, split="time", max_requests=400_000)
 
 
 # ============================== CLI ==============================
