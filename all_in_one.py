@@ -832,7 +832,7 @@ def build_pseudo_requests(n_users: int = 200_000, n_anchors: int = 2_000_000, se
          .collect())
     views = h.filter(pl.col("event_type") == "view")
     return (views.sample(min(n_anchors, views.height), seed=seed)
-            .select(pl.int_range(0, pl.len()).alias("request_id"), "user_id",
+            .select(pl.int_range(0, pl.len()).cast(pl.String).alias("request_id"), "user_id",
                     pl.col("item_id").alias("anchor_item_id"),
                     pl.col("event_time_offset_us").alias("anchor_view_offset_us")))
 
