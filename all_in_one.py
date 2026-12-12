@@ -42,6 +42,10 @@ HIST_REQ = ARTIFACTS_DIR / "hist_req.parquet"
 ITEM_TIME_STATS = ARTIFACTS_DIR / "item_time_stats.parquet"
 USER_FTM = ARTIFACTS_DIR / "user_ftm.parquet"
 USER_RECENT = ARTIFACTS_DIR / "user_recent.parquet"
+PSEUDO_REQUESTS = ARTIFACTS_DIR / "pseudo_requests.parquet"
+PSEUDO_CANDIDATES = ARTIFACTS_DIR / "pseudo_candidates.parquet"
+PSEUDO_FEATURES = ARTIFACTS_DIR / "pseudo_features.parquet"
+PSEUDO_HIST_REQ = ARTIFACTS_DIR / "pseudo_hist_req.parquet"
 
 # персональные каналы: сколько последних айтемов юзера до anchor берём для 2-hop
 USER_HIST_ITEMS = 20
@@ -435,12 +439,12 @@ def _build_user_recent(requests: pl.DataFrame) -> pl.LazyFrame:
     return pl.scan_parquet(str(USER_RECENT))
 
 
-def stage_candidates() -> None:
+def stage_candidates(requests: pl.DataFrame | None = None, out: Path = CANDIDATES) -> None:
     """Каналы (по убыванию приоритета): cov(anchor) -> 2-hop cov от истории юзера ->
     сами айтемы истории юзера -> fallback популярное в сегменте.
     Фильтры: активные, та же microcat+region, не anchor. До N_CANDIDATES на запрос."""
     ARTIFACTS_DIR.mkdir(exist_ok=True)
-    requests = load_requests()
+    requests = requests if requests is not None else load_requests()
     catalog = pl.read_parquet(CATALOG)
     req_seg = (
         requests.join(catalog.select(["item_id", "microcat_id", "region_id"]),
@@ -471,7 +475,7 @@ def stage_candidates() -> None:
     user_recent = _build_user_recent(requests)
 
     BATCH = 25_000
-    parts_dir = ARTIFACTS_DIR / "candidates_parts"
+    parts_dir = out.parent / (out.stem + "_parts")
     parts_dir.mkdir(exist_ok=True)
     for f in parts_dir.glob("*.parquet"):
         f.unlink()
@@ -575,22 +579,22 @@ def stage_candidates() -> None:
             .write_parquet(parts_dir / f"part-{b:04d}.parquet")
         print(f"batch {b + 1}/{(n + BATCH - 1) // BATCH}: ok", flush=True)
 
-    pl.scan_parquet(str(parts_dir / "*.parquet")).sink_parquet(str(CANDIDATES))
-    cnt = pl.scan_parquet(str(CANDIDATES)).group_by("request_id").len().collect()
-    print(f"saved candidates: {cnt.height:,} requests, медиана {cnt['len'].median()} кандидатов",
+    pl.scan_parquet(str(parts_dir / "*.parquet")).sink_parquet(str(out))
+    cnt = pl.scan_parquet(str(out)).group_by("request_id").len().collect()
+    print(f"saved candidates: {cnt.height:,} requests, медиана {cnt['len'].median()} кандидатов -> {out}",
           flush=True)
 
 
 # ============================== STAGE 3: FEATURES ==============================
 
-def _prepare_hist_req(request_users: pl.Series) -> None:
-    if HIST_REQ.exists():
+def _prepare_hist_req(request_users: pl.Series, path: Path = HIST_REQ) -> None:
+    if path.exists():
         return
     (pl.scan_parquet(HISTORY)
      .select(["user_id", "item_id", "event_type", "event_time_offset_us"])
-     .filter(pl.col("user_id").is_in(request_users))
-     .sink_parquet(str(HIST_REQ)))
-    print(f"hist_req -> {HIST_REQ}", flush=True)
+     .filter(pl.col("user_id").is_in(request_users.to_list()))
+     .sink_parquet(str(path)))
+    print(f"hist_req -> {path}", flush=True)
 
 
 def _build_item_time_stats() -> None:
@@ -611,24 +615,22 @@ def _build_item_time_stats() -> None:
     print(f"item_time_stats -> {ITEM_TIME_STATS}", flush=True)
 
 
-def stage_features(main_only: bool = False, limit: int = 0) -> None:
+def stage_features(requests: pl.DataFrame, candidates_path: Path = CANDIDATES,
+                   out: Path = FEATURES, hist_req_path: Path = HIST_REQ) -> None:
     """Фичи пары (request, candidate) строго до anchor. Батчи по request_id."""
     ARTIFACTS_DIR.mkdir(exist_ok=True)
-    requests = load_requests(main_only=main_only)
-    if limit:
-        requests = requests.head(limit)
     catalog = pl.read_parquet(CATALOG, columns=["item_id", "location_id"])
-    _prepare_hist_req(requests["user_id"].unique())
+    _prepare_hist_req(requests["user_id"].unique(), hist_req_path)
     _build_item_time_stats()
 
-    parts_dir = ARTIFACTS_DIR / "features_parts"
+    parts_dir = out.parent / (out.stem + "_parts")
     parts_dir.mkdir(exist_ok=True)
     for f in parts_dir.glob("*.parquet"):
         f.unlink()
 
     req_ids = requests["request_id"].to_list()
     BATCH = 10_000
-    cand = pl.scan_parquet(str(CANDIDATES))
+    cand = pl.scan_parquet(str(candidates_path))
     for b, i in enumerate(range(0, len(req_ids), BATCH)):
         batch_req = req_ids[i:i + BATCH]
         cb = cand.filter(pl.col("request_id").is_in(batch_req)).collect()
@@ -657,7 +659,7 @@ def stage_features(main_only: bool = False, limit: int = 0) -> None:
             pl.col("pop_at_anchor").fill_null(0.0), pl.col("n_events_at_anchor").fill_null(0)])
 
         pairs = cb.select(["request_id", "user_id", "item_id", "anchor_view_offset_us"]).unique()
-        uh = (pl.scan_parquet(str(HIST_REQ))
+        uh = (pl.scan_parquet(str(hist_req_path))
               .filter(pl.col("user_id").is_in(cb["user_id"].unique()))
               .join(pairs.lazy(), on=["user_id", "item_id"], how="inner")
               .filter(pl.col("event_time_offset_us") < pl.col("anchor_view_offset_us"))
@@ -675,25 +677,23 @@ def stage_features(main_only: bool = False, limit: int = 0) -> None:
         feats.write_parquet(parts_dir / f"part-{b:04d}.parquet")
         print(f"batch {b + 1}: {feats.height:,} pairs", flush=True)
 
-    pl.scan_parquet(str(parts_dir / "*.parquet")).sink_parquet(str(FEATURES))
-    print(f"saved -> {FEATURES}", flush=True)
+    pl.scan_parquet(str(parts_dir / "*.parquet")).sink_parquet(str(out))
+    print(f"saved -> {out}", flush=True)
 
 
 # ============================== STAGE 4: TRAIN RANKER ==============================
 
-def stage_train(val_frac: float = 0.2, split: str = "random", limit: int = 0) -> None:
+def stage_train(requests: pl.DataFrame, features_path: Path = FEATURES,
+                val_frac: float = 0.2, split: str = "random") -> None:
     """CatBoost ranker. Таргет: ftm@24h после anchor. Сплит по request_id:
     random или time (последние val_frac по времени — честнее для temporальных данных)."""
     import numpy as np
     from catboost import CatBoostRanker, Pool
 
     ARTIFACTS_DIR.mkdir(exist_ok=True)
-    requests = pl.read_parquet(REQUESTS)
-    if limit:
-        requests = requests.head(limit)
     req_ids = requests["request_id"].to_list()
 
-    feats = (pl.scan_parquet(str(FEATURES))
+    feats = (pl.scan_parquet(str(features_path))
              .filter(pl.col("request_id").is_in(req_ids)).collect())
     targets = load_targets(requests)
     tgt_map = dict(zip(targets["request_id"].to_list(), targets["target_items"].to_list()))
@@ -801,12 +801,39 @@ def stage_submit(main_only: bool = False, limit: int = 0) -> None:
         print(f"saved {out.height:,} rows -> {path}", flush=True)
 
 
+def build_pseudo_requests(n_users: int = 200_000, n_anchors: int = 2_000_000, seed: int = 42) -> pl.DataFrame:
+    """Псевдо-запросы из истории: случайные view-события как anchor'ы."""
+    users = pl.scan_parquet(HISTORY).select("user_id").unique().collect().sample(n_users, seed=seed)
+    h = (pl.scan_parquet(HISTORY)
+         .select(["user_id", "item_id", "event_type", "event_time_offset_us"])
+         .filter(pl.col("user_id").is_in(users["user_id"].to_list()))
+         .collect())
+    views = h.filter(pl.col("event_type") == "view")
+    return (views.sample(min(n_anchors, views.height), seed=seed)
+            .select(pl.int_range(0, pl.len()).alias("request_id"), "user_id",
+                    pl.col("item_id").alias("anchor_item_id"),
+                    pl.col("event_time_offset_us").alias("anchor_view_offset_us")))
+
+
+def stage_train_pseudo(n_users: int = 200_000, n_anchors: int = 2_000_000,
+                       val_frac: float = 0.2, seed: int = 42) -> None:
+    """Обучение ранкера на псевдо-запросах из истории (на реальных requests после фикса
+    времени наблюдаемых таргетов единицы). Time split: val = последние val_frac по времени."""
+    ARTIFACTS_DIR.mkdir(exist_ok=True)
+    pseudo = build_pseudo_requests(n_users, n_anchors, seed)
+    pseudo.write_parquet(PSEUDO_REQUESTS)
+    print(f"pseudo requests: {pseudo.height:,} -> {PSEUDO_REQUESTS}", flush=True)
+    stage_candidates(pseudo, out=PSEUDO_CANDIDATES)
+    stage_features(pseudo, PSEUDO_CANDIDATES, PSEUDO_FEATURES, PSEUDO_HIST_REQ)
+    stage_train(pseudo, PSEUDO_FEATURES, val_frac=val_frac, split="time")
+
+
 # ============================== CLI ==============================
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Avito i2i pipeline (all-in-one)")
     ap.add_argument("stage", choices=["eda", "diag", "covisitation", "candidates", "features",
-                                      "train", "submit", "all"])
+                                      "train", "train_pseudo", "submit", "all"])
     ap.add_argument("--main-only", action="store_true")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--val-frac", type=float, default=0.2)
@@ -822,16 +849,18 @@ def main() -> None:
     elif args.stage == "candidates":
         stage_candidates()
     elif args.stage == "features":
-        stage_features(main_only=args.main_only, limit=args.limit)
+        stage_features(load_requests())
     elif args.stage == "train":
-        stage_train(val_frac=args.val_frac, split=args.split, limit=args.limit)
+        stage_train(pl.read_parquet(REQUESTS), val_frac=args.val_frac, split=args.split)
+    elif args.stage == "train_pseudo":
+        stage_train_pseudo(val_frac=args.val_frac)
     elif args.stage == "submit":
         stage_submit(main_only=args.main_only, limit=args.limit)
     elif args.stage == "all":
         stage_covisitation()
         stage_candidates()
-        stage_features()
-        stage_train(val_frac=args.val_frac, split=args.split)
+        stage_features(load_requests())
+        stage_train_pseudo(val_frac=args.val_frac)
         stage_submit()
 
 
