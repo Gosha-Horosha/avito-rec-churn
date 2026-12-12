@@ -422,9 +422,9 @@ def stage_covisitation(user_chunk: int = 100_000) -> None:
             .with_columns((pl.col("w_norm") * (-pl.col("gap") / cfg["tau_us"]).exp()).alias("wd"))
             .group_by(["item_a", "item_b"])
             .agg(pl.col("wd").sum().alias("w_sum"))
-            .join(pop.select(pl.col("item_id").alias("item_a"), pl.col("pop").alias("pop_a")),
+            .join(pop.select(pl.col("item_id").alias("item_a"), pl.col("pop").alias("pop_a")).lazy(),
                   on="item_a", how="left")
-            .join(pop.select(pl.col("item_id").alias("item_b"), pl.col("pop").alias("pop_b")),
+            .join(pop.select(pl.col("item_id").alias("item_b"), pl.col("pop").alias("pop_b")).lazy(),
                   on="item_b", how="left")
             .with_columns((pl.col("w_sum") / (pl.col("pop_a") * pl.col("pop_b")).sqrt()).alias("score"))
             .with_columns(pl.col("score").rank(method="ordinal", descending=True).over("item_a").alias("rk"))
