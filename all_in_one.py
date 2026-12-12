@@ -410,7 +410,7 @@ def stage_covisitation(user_chunk: int = 100_000) -> None:
                  .select("item_a", "item_b", "w_norm", "gap"))
         # агрегируем внутри чанка и пишем на диск
         (pairs.group_by(["item_a", "item_b", "gap"]).agg(pl.col("w_norm").sum())
-         .sink_parquet(str(parts_dir / f"part-{ci:04d}.parquet")))
+         .lazy().sink_parquet(str(parts_dir / f"part-{ci:04d}.parquet")))
         print(f"chunk {ci + 1}/{n_chunks}: users={len(users_c):,}, pairs={pairs.height:,}", flush=True)
 
     # финальная агрегация стримингом + нормировка + топ-K по окнам
