@@ -314,16 +314,16 @@ def diag() -> None:
     hist_pre = (
         pl.scan_parquet(HISTORY)
         .select(["user_id", "item_id", "event_time_offset_us"])
-        .join(requests.select(["user_id", "anchor_view_offset_us"]).lazy(), on="user_id")
+        .join(requests.select(["request_id", "user_id", "anchor_view_offset_us"]).lazy(), on="user_id")
         .filter(pl.col("event_time_offset_us") > pl.col("anchor_view_offset_us"))
-        .select("user_id", "item_id")
+        .select("request_id", "user_id", "item_id")
         .unique()
         .collect()
     )
     t_ex = targets.explode("target_items").rename({"target_items": "t_item"})
     t_ex = t_ex.join(requests.select("request_id", "user_id"), on="request_id")
     n_total = t_ex.height
-    n_hist = t_ex.join(hist_pre, left_on=["user_id", "t_item"], right_on=["user_id", "item_id"],
+    n_hist = t_ex.join(hist_pre, left_on=["request_id", "t_item"], right_on=["request_id", "item_id"],
                        how="semi").height
     print(f"[user-history channel] таргетов, уже бывших у юзера до anchor: {n_hist}/{n_total} "
           f"= {n_hist / n_total:.4f}")
