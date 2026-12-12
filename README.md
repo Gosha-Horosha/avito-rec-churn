@@ -56,6 +56,20 @@
   - **Recall@100** — sanity check кандидатогенерации
 
 ## Запуск
+
+Все стадии собраны в одном файле `all_in_one.py` (пока не разнесён по модулям):
+```bash
+python all_in_one.py eda            # EDA: формы, события, время, потолок по таргетам
+python all_in_one.py diag           # диагностика Recall@100 (потолок, per-request, цена фильтра, бейзлайн)
+python all_in_one.py covisitation   # co-visitation матрицы (session/day, симметричные пары, tau-decay)
+python all_in_one.py candidates     # кандидатогенерация
+python all_in_one.py features       # фичи (строго до anchor)
+python all_in_one.py train --split time   # CatBoost + NDCG@10 (random или time split)
+python all_in_one.py submit         # answer.csv + answer_extra.csv
+python all_in_one.py all            # весь пайплайн
+```
+
+Разнесённый по модулям вариант:
 ```bash
 pip install -r requirements.txt
 python -m src.build_covisitation
