@@ -4,3 +4,9 @@ __pycache__/
 *.pyc
 .ipynb_checkpoints/
 .env
+public_dataset/
+public_dataset/
+public_dataset/
+public_dataset/
+catboost_info/
+*.parquet
