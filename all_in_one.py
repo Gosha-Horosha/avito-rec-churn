@@ -41,6 +41,10 @@ ITEM_POPULARITY = ARTIFACTS_DIR / "item_popularity.parquet"
 HIST_REQ = ARTIFACTS_DIR / "hist_req.parquet"
 ITEM_TIME_STATS = ARTIFACTS_DIR / "item_time_stats.parquet"
 USER_FTM = ARTIFACTS_DIR / "user_ftm.parquet"
+USER_RECENT = ARTIFACTS_DIR / "user_recent.parquet"
+
+# персональные каналы: сколько последних айтемов юзера до anchor берём для 2-hop
+USER_HIST_ITEMS = 20
 
 SUBMISSIONS_DIR = Path("submissions")
 
@@ -412,8 +416,28 @@ def stage_covisitation() -> None:
 
 # ============================== STAGE 2: CANDIDATES ==============================
 
+def _build_user_recent(requests: pl.DataFrame) -> pl.LazyFrame:
+    """(request_id, u_item) — последние USER_HIST_ITEMS айтемов юзера строго ДО anchor.
+    offset больше = событие раньше; сортируем по offset по возрастанию и берём head = самые поздние."""
+    if USER_RECENT.exists():
+        return pl.scan_parquet(str(USER_RECENT))
+    req_u = requests.select(["request_id", "user_id", "anchor_view_offset_us"])
+    (pl.scan_parquet(HISTORY)
+     .select(["user_id", "item_id", "event_time_offset_us"])
+     .join(req_u.lazy(), on="user_id")
+     .filter(pl.col("event_time_offset_us") > pl.col("anchor_view_offset_us"))
+     .sort(["request_id", "event_time_offset_us"])
+     .group_by("request_id", maintain_order=True)
+     .agg(pl.col("item_id").head(USER_HIST_ITEMS).alias("u_item"))
+     .explode("u_item")
+     .sink_parquet(str(USER_RECENT)))
+    print(f"user_recent -> {USER_RECENT}", flush=True)
+    return pl.scan_parquet(str(USER_RECENT))
+
+
 def stage_candidates() -> None:
-    """Каналы: co-visitation (max score по окнам) + fallback популярное в сегменте.
+    """Каналы (по убыванию приоритета): cov(anchor) -> 2-hop cov от истории юзера ->
+    сами айтемы истории юзера -> fallback популярное в сегменте.
     Фильтры: активные, та же microcat+region, не anchor. До N_CANDIDATES на запрос."""
     ARTIFACTS_DIR.mkdir(exist_ok=True)
     requests = load_requests()
@@ -442,6 +466,10 @@ def stage_candidates() -> None:
              pl.col("pop").head(SEGMENT_POP_TOP).alias("pop"))
     )
 
+    # cov матрица в ориентации "u_item -> соседи" для 2-hop канала
+    cov_u = cov_pw.rename({"item_id": "u_item", "neighbor_id": "item_id"})
+    user_recent = _build_user_recent(requests)
+
     BATCH = 25_000
     parts_dir = ARTIFACTS_DIR / "candidates_parts"
     parts_dir.mkdir(exist_ok=True)
@@ -452,6 +480,9 @@ def stage_candidates() -> None:
     for i in range(0, n, BATCH):
         b = i // BATCH
         batch = req_seg.slice(i, BATCH)
+        batch_ids = batch["request_id"].to_list()
+
+        # --- канал 1: co-visitation соседи anchor ---
         cand_cov = (
             batch.join(cov_pw, left_on="anchor_item_id", right_on="item_id", how="inner")
             .rename({"neighbor_id": "item_id"})
@@ -466,16 +497,71 @@ def stage_candidates() -> None:
             .filter(pl.col("rank") <= N_CANDIDATES)
         )
         cov_cnt = cand_cov.group_by("request_id").len().rename({"len": "n_cov"})
+
+        # --- канал 2: 2-hop — соседи последних айтемов юзера до anchor ---
+        ur_b = user_recent.filter(pl.col("request_id").is_in(batch_ids)).collect()
+        cand_2hop = (
+            batch.join(ur_b, on="request_id", how="inner")
+            .join(cov_u, on="u_item", how="inner")
+            .join(catalog.select(["item_id", "microcat_id", "region_id"]), on="item_id", how="left")
+            .filter((pl.col("microcat_id") == pl.col("seg_microcat"))
+                    & (pl.col("region_id") == pl.col("seg_region"))
+                    & (pl.col("item_id") != pl.col("anchor_item_id")))
+            .group_by(["request_id", "item_id"])
+            .agg(pl.col("cov_score").sum().alias("cov_score"),
+                 pl.col("cov_session").max().alias("cov_session"),
+                 pl.col("cov_day").max().alias("cov_day"))
+            .join(cand_cov.select(["request_id", "item_id"]), on=["request_id", "item_id"], how="anti")
+            .join(cov_cnt, on="request_id", how="left")
+            .with_columns(pl.col("n_cov").fill_null(0))
+            .with_columns(pl.col("cov_score").rank(method="ordinal", descending=True)
+                          .over("request_id").alias("r2"))
+            .with_columns((pl.col("r2") + pl.col("n_cov")).alias("rank"))
+            .filter(pl.col("rank") <= N_CANDIDATES)
+            .select("request_id", "item_id", "cov_score", "cov_session", "cov_day",
+                    "rank", pl.lit("2hop").alias("source"))
+        )
+        hop_cnt = cand_2hop.group_by("request_id").len().rename({"len": "n_2hop"})
+
+        # --- канал 3: сами айтемы из истории юзера до anchor ---
+        cand_hist = (
+            batch.join(ur_b.select(["request_id", "u_item"]), on="request_id", how="inner")
+            .rename({"u_item": "item_id"})
+            .join(catalog.select(["item_id", "microcat_id", "region_id"]), on="item_id", how="left")
+            .filter((pl.col("microcat_id") == pl.col("seg_microcat"))
+                    & (pl.col("region_id") == pl.col("seg_region"))
+                    & (pl.col("item_id") != pl.col("anchor_item_id")))
+            .unique(subset=["request_id", "item_id"])
+            .join(cand_cov.select(["request_id", "item_id"]), on=["request_id", "item_id"], how="anti")
+            .join(cand_2hop.select(["request_id", "item_id"]), on=["request_id", "item_id"], how="anti")
+            .join(cov_cnt, on="request_id", how="left")
+            .join(hop_cnt, on="request_id", how="left")
+            .with_columns(pl.col("n_cov").fill_null(0), pl.col("n_2hop").fill_null(0))
+            .with_columns(pl.col("item_id").rank(method="ordinal").over("request_id").alias("rh"))
+            .with_columns((pl.col("rh") + pl.col("n_cov") + pl.col("n_2hop")).alias("rank"))
+            .filter(pl.col("rank") <= N_CANDIDATES)
+            .select("request_id", "item_id", pl.lit(0.0).alias("cov_score"),
+                    pl.lit(0.0).alias("cov_session"), pl.lit(0.0).alias("cov_day"),
+                    "rank", pl.lit("hist").alias("source"))
+        )
+        hist_cnt = cand_hist.group_by("request_id").len().rename({"len": "n_hist"})
+
+        # --- канал 4: fallback популярное в сегменте ---
         cand_pop = (
             batch.join(seg_pop, left_on=["seg_microcat", "seg_region"],
                        right_on=["microcat_id", "region_id"], how="left")
             .explode(["item_id", "pop"])
             .filter(pl.col("item_id") != pl.col("anchor_item_id"))
             .join(cand_cov.select(["request_id", "item_id"]), on=["request_id", "item_id"], how="anti")
+            .join(cand_2hop.select(["request_id", "item_id"]), on=["request_id", "item_id"], how="anti")
+            .join(cand_hist.select(["request_id", "item_id"]), on=["request_id", "item_id"], how="anti")
             .join(cov_cnt, on="request_id", how="left")
-            .with_columns(pl.col("n_cov").fill_null(0))
+            .join(hop_cnt, on="request_id", how="left")
+            .join(hist_cnt, on="request_id", how="left")
+            .with_columns(pl.col("n_cov").fill_null(0), pl.col("n_2hop").fill_null(0),
+                          pl.col("n_hist").fill_null(0))
             .with_columns((pl.col("pop").rank(method="ordinal", descending=True).over("request_id")
-                           + pl.col("n_cov")).alias("rank"))
+                           + pl.col("n_cov") + pl.col("n_2hop") + pl.col("n_hist")).alias("rank"))
             .filter(pl.col("rank") <= N_CANDIDATES)
             .select("request_id", "item_id",
                     pl.col("pop").cast(pl.Float64).alias("cov_score"),
@@ -484,7 +570,8 @@ def stage_candidates() -> None:
         )
         cand_cov = cand_cov.select(["request_id", "item_id", "cov_score", "cov_session", "cov_day",
                                     "rank", "source"])
-        pl.concat([cand_cov, cand_pop], how="diagonal_relaxed").sort(["request_id", "rank"]) \
+        pl.concat([cand_cov, cand_2hop, cand_hist, cand_pop], how="diagonal_relaxed") \
+            .sort(["request_id", "rank"]) \
             .write_parquet(parts_dir / f"part-{b:04d}.parquet")
         print(f"batch {b + 1}/{(n + BATCH - 1) // BATCH}: ok", flush=True)
 
