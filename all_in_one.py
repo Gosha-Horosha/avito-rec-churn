@@ -669,7 +669,7 @@ def stage_features(requests: pl.DataFrame, candidates_path: Path = CANDIDATES,
         cb = cb.with_columns((pl.col("anchor_view_offset_us") // HOUR_US).cast(pl.Int32)
                              .alias("anchor_bucket"))
         stats_b = (pl.scan_parquet(str(ITEM_TIME_STATS))
-                   .filter(pl.col("item_id").is_in(cb["item_id"].unique()))
+                   .filter(pl.col("item_id").is_in(cb["item_id"].unique().to_list()))
                    .collect())
         pop = (cb.select(["request_id", "item_id", "anchor_bucket"])
                .join(stats_b, on="item_id", how="inner")
@@ -682,7 +682,7 @@ def stage_features(requests: pl.DataFrame, candidates_path: Path = CANDIDATES,
 
         pairs = cb.select(["request_id", "user_id", "item_id", "anchor_view_offset_us"]).unique()
         uh = (pl.scan_parquet(str(hist_req_path))
-              .filter(pl.col("user_id").is_in(cb["user_id"].unique()))
+              .filter(pl.col("user_id").is_in(cb["user_id"].unique().to_list()))
               .join(pairs.lazy(), on=["user_id", "item_id"], how="inner")
               .filter(pl.col("event_time_offset_us") < pl.col("anchor_view_offset_us"))
               .group_by(["request_id", "item_id"])
