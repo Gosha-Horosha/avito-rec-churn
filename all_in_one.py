@@ -336,10 +336,13 @@ def diag() -> None:
 
 # ============================== STAGE 1: COVISITATION ==============================
 
-def stage_covisitation() -> None:
+def stage_covisitation(user_chunk: int = 100_000) -> None:
     """Две матрицы (session/day): пары событий одного юзера с разрывом <= окна,
     вес = max(w_a, w_b) * exp(-gap/tau), симметричные пары, cosine-нормировка,
-    топ-TOPK_NEIGHBORS соседей на айтем (только для anchor-айтемов из запросов)."""
+    топ-TOPK_NEIGHBORS соседей на айтем (только для anchor-айтемов из запросов).
+
+    Память: история обрабатывается чанками по user_chunk юзеров, пары агрегируются
+    на диск (parts), финальный group_by — стримингом. Пик RAM ~ один чанк."""
     ARTIFACTS_DIR.mkdir(exist_ok=True)
     anchors = pl.concat([
         pl.read_parquet(REQUESTS, columns=["anchor_item_id"]),
@@ -347,58 +350,76 @@ def stage_covisitation() -> None:
     ]).unique()
 
     catalog_ids = pl.read_parquet(CATALOG, columns=["item_id"])
-    h = (
-        pl.scan_parquet(HISTORY)
-        .select(["user_id", "item_id", "event_type", "event_time_offset_us"])
-        .join(catalog_ids.lazy(), on="item_id", how="semi")
-        .with_columns(
-            pl.col("event_type").replace_strict(EVENT_WEIGHTS, default=0.0).cast(pl.Float32).alias("w")
-        )
-        .sort(["user_id", "event_time_offset_us"], descending=[False, True])
-        .collect()
-    )
-    print(f"history (active items): {h.height:,} rows", flush=True)
 
-    pop = h.group_by("item_id").agg(pl.col("w").sum().alias("pop"))
-    pop.write_parquet(ITEM_POPULARITY)
+    # популярность айтема — стримингом, без загрузки всей истории
+    (pl.scan_parquet(HISTORY)
+     .select(["item_id", "event_type"])
+     .join(catalog_ids.lazy(), on="item_id", how="semi")
+     .with_columns(pl.col("event_type").replace_strict(EVENT_WEIGHTS, default=0.0).cast(pl.Float32).alias("w"))
+     .group_by("item_id")
+     .agg(pl.col("w").sum().alias("pop"))
+     .sink_parquet(str(ITEM_POPULARITY)))
+    pop = pl.read_parquet(ITEM_POPULARITY)
+    print(f"popularity: {pop.height:,} items", flush=True)
 
-    # пары (i, i+k), k=1..PAIR_SKIP
-    shifts = []
-    for k in range(1, PAIR_SKIP + 1):
-        shifts += [
-            pl.col("item_id").shift(-k).over("user_id").alias(f"item_b{k}"),
-            (pl.col("event_time_offset_us")
-             - pl.col("event_time_offset_us").shift(-k).over("user_id")).alias(f"gap{k}"),
-            pl.col("w").shift(-k).over("user_id").alias(f"wb{k}"),
-        ]
-    h = h.with_columns(shifts)
-    parts = []
-    for k in range(1, PAIR_SKIP + 1):
-        p = h.select(
-            pl.col("item_id").alias("item_a"),
-            pl.col(f"item_b{k}").alias("item_b"),
-            pl.max_horizontal(pl.col("w"), pl.col(f"wb{k}")).alias("w"),
-            pl.col(f"gap{k}").alias("gap"),
-        ).filter(pl.col("item_b").is_not_null() & (pl.col("item_a") != pl.col("item_b")))
-        parts.append(p)
-        if SYMMETRIC_PAIRS:
-            parts.append(p.select(
-                pl.col("item_b").alias("item_a"),
-                pl.col("item_a").alias("item_b"),
-                "w", "gap",
-            ))
-    pairs = pl.concat(parts).join(anchors, left_on="item_a", right_on="anchor_item_id", how="semi")
-    print(f"pairs (anchors as item_a): {pairs.height:,}", flush=True)
+    # чанки юзеров
+    all_users = pl.scan_parquet(HISTORY).select("user_id").unique().collect()["user_id"].to_list()
+    parts_dir = ARTIFACTS_DIR / "cov_pairs_parts"
+    parts_dir.mkdir(exist_ok=True)
+    for f in parts_dir.glob("*.parquet"):
+        f.unlink()
 
-    pairs = pairs.join(pop.select(pl.col("item_id").alias("item_b"), "pop"), on="item_b", how="left")
-    pairs = pairs.with_columns((pl.col("w") / (1 + pl.col("pop")).log()).alias("w_norm"))
+    n_chunks = (len(all_users) + user_chunk - 1) // user_chunk
+    for ci in range(n_chunks):
+        users_c = all_users[ci * user_chunk:(ci + 1) * user_chunk]
+        h = (pl.scan_parquet(HISTORY)
+             .select(["user_id", "item_id", "event_type", "event_time_offset_us"])
+             .join(catalog_ids.lazy(), on="item_id", how="semi")
+             .filter(pl.col("user_id").is_in(users_c))
+             .with_columns(pl.col("event_type").replace_strict(EVENT_WEIGHTS, default=0.0)
+                           .cast(pl.Float32).alias("w"))
+             .sort(["user_id", "event_time_offset_us"], descending=[False, True])
+             .collect())
+        # пары (i, i+k), k=1..PAIR_SKIP, в обе стороны
+        shifts = []
+        for k in range(1, PAIR_SKIP + 1):
+            shifts += [
+                pl.col("item_id").shift(-k).over("user_id").alias(f"item_b{k}"),
+                (pl.col("event_time_offset_us")
+                 - pl.col("event_time_offset_us").shift(-k).over("user_id")).alias(f"gap{k}"),
+                pl.col("w").shift(-k).over("user_id").alias(f"wb{k}"),
+            ]
+        h = h.with_columns(shifts)
+        parts = []
+        for k in range(1, PAIR_SKIP + 1):
+            p = h.select(
+                pl.col("item_id").alias("item_a"),
+                pl.col(f"item_b{k}").alias("item_b"),
+                pl.max_horizontal(pl.col("w"), pl.col(f"wb{k}")).alias("w"),
+                pl.col(f"gap{k}").alias("gap"),
+            ).filter(pl.col("item_b").is_not_null() & (pl.col("item_a") != pl.col("item_b")))
+            parts.append(p)
+            if SYMMETRIC_PAIRS:
+                parts.append(p.select(pl.col("item_b").alias("item_a"),
+                                      pl.col("item_a").alias("item_b"), "w", "gap"))
+        pairs = (pl.concat(parts)
+                 .join(anchors, left_on="item_a", right_on="anchor_item_id", how="semi")
+                 .join(pop.select(pl.col("item_id").alias("item_b"), "pop"),
+                       on="item_b", how="left")
+                 .with_columns((pl.col("w") / (1 + pl.col("pop")).log()).alias("w_norm"))
+                 .select("item_a", "item_b", "w_norm", "gap"))
+        # агрегируем внутри чанка и пишем на диск
+        (pairs.group_by(["item_a", "item_b", "gap"]).agg(pl.col("w_norm").sum())
+         .sink_parquet(str(parts_dir / f"part-{ci:04d}.parquet")))
+        print(f"chunk {ci + 1}/{n_chunks}: users={len(users_c):,}, pairs={pairs.height:,}", flush=True)
 
-    out = []
+    # финальная агрегация стримингом + нормировка + топ-K по окнам
+    out_frames = []
     for name, cfg in WINDOWS.items():
-        tau = cfg["tau_us"]
         agg = (
-            pairs.filter(pl.col("gap") <= cfg["gap_us"])
-            .with_columns((pl.col("w_norm") * (-pl.col("gap") / tau).exp()).alias("wd"))
+            pl.scan_parquet(str(parts_dir / "*.parquet"))
+            .filter(pl.col("gap") <= cfg["gap_us"])
+            .with_columns((pl.col("w_norm") * (-pl.col("gap") / cfg["tau_us"]).exp()).alias("wd"))
             .group_by(["item_a", "item_b"])
             .agg(pl.col("wd").sum().alias("w_sum"))
             .join(pop.select(pl.col("item_id").alias("item_a"), pl.col("pop").alias("pop_a")),
@@ -410,11 +431,12 @@ def stage_covisitation() -> None:
             .filter(pl.col("rk") <= TOPK_NEIGHBORS)
             .select(pl.col("item_a").alias("item_id"), pl.col("item_b").alias("neighbor_id"),
                     "score", pl.lit(name).alias("window"))
+            .collect()
         )
         print(f"  matrix '{name}': {agg.height:,} neighbors", flush=True)
-        out.append(agg)
+        out_frames.append(agg)
 
-    pl.concat(out).write_parquet(COVISITATION)
+    pl.concat(out_frames).write_parquet(COVISITATION)
     print(f"saved -> {COVISITATION}", flush=True)
 
 
