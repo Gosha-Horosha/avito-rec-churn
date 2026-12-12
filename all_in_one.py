@@ -294,11 +294,10 @@ def diag() -> None:
         requests.join(cat, left_on="anchor_item_id", right_on="item_id", how="left")
         .select("request_id", "anchor_item_id", "microcat_id", "region_id")
         .join(seg_pop, on=["microcat_id", "region_id"], how="left")
-        .with_columns(
-            pl.col("pop_items").list.set_difference(pl.col("anchor_item_id").cast(pl.List(pl.Int64)))
-            .list.head(N_CANDIDATES).alias("cand_items")
-        )
-        .select("request_id", "cand_items")
+        .explode("pop_items")
+        .filter(pl.col("pop_items") != pl.col("anchor_item_id"))
+        .group_by("request_id", maintain_order=True)
+        .agg(pl.col("pop_items").head(N_CANDIDATES).alias("cand_items"))
     )
     base_cand = base.explode("cand_items").rename({"cand_items": "item_id"})
     base_cand = base_cand.with_columns(
