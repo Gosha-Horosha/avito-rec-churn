@@ -291,7 +291,10 @@ def stage_submit():
             continue
         df = df.with_columns(pl.lit(model.predict(df.select(FEATURE_COLS).to_pandas())).alias("score"))
         df = df.join(ftm, on=["user_id", "item_id"], how="anti")
-        (df.sort(["request_id", "score"], descending=[False, True])
+        # RRF-бленд ранга модели и cov-ранга (на валидационном срезе лучше чистой модели: 0.136 vs 0.123)
+        df = (df.with_columns(pl.col("score").rank(method="ordinal", descending=True).over("request_id").alias("mr"))
+              .with_columns((1.0 / (60 + pl.col("mr")) + 1.0 / (60 + pl.col("rank"))).alias("rrf")))
+        (df.sort(["request_id", "rrf"], descending=[False, True])
          .group_by("request_id", maintain_order=True)
          .agg(pl.col("item_id").head(CFG["top_k"]).alias("item_ids"))
          .write_parquet(parts / f"p{bi:04d}.parquet"))
