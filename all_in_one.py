@@ -744,6 +744,17 @@ def stage_train(requests: pl.DataFrame, features_path: Path = FEATURES,
     f0 = set(feats.filter(pl.col("request_id") == rid0)["item_id"].to_list())
     print(f"request {rid0}: targets={t0}, кандидатов={len(f0)}, "
           f"таргеты в кандидатах: {[t in f0 for t in t0]}", flush=True)
+    item_global = (feats.select("item_id").unique()
+                   .join(tgt_ex.select("item_id").unique(), on="item_id", how="inner").height)
+    print(f"глобальное пересечение item_id: {item_global:,} из {tgt_ex['item_id'].n_unique():,} уникальных таргетов", flush=True)
+    common = (tgt_ex.select("request_id").unique()
+              .join(feats.select("request_id").unique(), on="request_id", how="inner"))
+    rid1 = common["request_id"][0]
+    t1 = tgt_ex.filter(pl.col("request_id") == rid1)["item_id"].to_list()
+    f1 = feats.filter(pl.col("request_id") == rid1)
+    print(f"request {rid1}: targets={t1}, n_cand={f1.height}, по source={f1.group_by('source').len().rows()}",
+          flush=True)
+    print("  таргеты в кандидатах:", [t in set(f1['item_id'].to_list()) for t in t1], flush=True)
     feats = (feats.join(tgt_ex, on=["request_id", "item_id"], how="left")
              .with_columns(pl.col("label").fill_null(0).cast(pl.Int8)))
     print(f"positives: {feats['label'].sum():,} / {feats.height:,}", flush=True)
