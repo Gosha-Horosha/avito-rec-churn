@@ -7,7 +7,8 @@ import polars as pl
 import helpers as H
 
 CFG = H.CFG
-MATRIX_CUTOFF_US = -CFG["matrix_cutoff_days"] * 24 * 3600 * 1_000_000  # offset границы: позже него — val-период, в матрицы не включаем
+MATRIX_CUTOFF_US = -CFG["matrix_cutoff_days"] * 24 * 3600 * 1_000_000  # "меньше offset = позже":
+# val-период = последние 6 дней (offset ближе к 0). В матрицы берём только РАННИЕ события: offset < cutoff
 ART = H.ART
 SUB = Path(CFG["submissions_dir"])
 EVENT_W = {"view": 1.0, "favorite": 5.0, "first_text_message": 10.0}
@@ -24,7 +25,7 @@ def stage_cov():
                          pl.read_parquet(str(H.REQUESTS_EXTRA), columns=["anchor_item_id"])]).unique()
     cat_ids = pl.read_parquet(str(H.CATALOG), columns=["item_id"])
     (pl.scan_parquet(str(H.HISTORY)).select(["item_id", "event_type", "event_time_offset_us"])
-     .filter(pl.col("event_time_offset_us") > MATRIX_CUTOFF_US)  # анти-ликаж: без val-периода
+     .filter(pl.col("event_time_offset_us") < MATRIX_CUTOFF_US)  # анти-ликаж: без val-периода (offset < -6д)
      .join(cat_ids.lazy(), on="item_id", how="semi")
      .with_columns(pl.col("event_type").replace_strict(EVENT_W, default=0.0).alias("w"))
      .group_by("item_id").agg(pl.col("w").sum().alias("pop"))
@@ -38,7 +39,7 @@ def stage_cov():
     for ci in range(0, len(users), ch):
         uc = users[ci:ci + ch]
         h = (pl.scan_parquet(str(H.HISTORY)).select(["user_id", "item_id", "event_type", "event_time_offset_us"])
-             .filter(pl.col("event_time_offset_us") > MATRIX_CUTOFF_US)  # анти-ликаж
+             .filter(pl.col("event_time_offset_us") < MATRIX_CUTOFF_US)  # анти-ликаж
              .join(cat_ids.lazy(), on="item_id", how="semi")
              .filter(pl.col("user_id").is_in(uc))
              .with_columns(pl.col("event_type").replace_strict(EVENT_W, default=0.0).cast(pl.Float32).alias("w"))
@@ -154,7 +155,13 @@ def stage_candidates(requests, out):
               .select("request_id", pl.col("items").alias("item_id"), pl.lit(0.0).alias("cov_score"),
                       pl.lit(0.0).alias("cov_session"), pl.lit(0.0).alias("cov_day"), "rank", pl.lit("pop").alias("source")))
         top = (pl.concat([c1, c2, c3, c4])
-               .sort(["request_id", "rank"]).group_by("request_id", maintain_order=True)
+               .with_columns(pl.when(pl.col("source") == "cov").then(0)
+                               .when(pl.col("source") == "2hop").then(1)
+                               .when(pl.col("source") == "hist").then(2)
+                               .otherwise(3).alias("prio"))
+               .sort(["request_id", "prio", "rank"])
+               .unique(subset=["request_id", "item_id"], keep="first")  # дедуп между каналами
+               .group_by("request_id", maintain_order=True)
                .agg(pl.col("item_id").head(K).alias("item_ids"),
                     pl.col("cov_score").head(K).alias("cs"), pl.col("cov_session").head(K).alias("cse"),
                     pl.col("cov_day").head(K).alias("cd"), pl.col("source").head(K).alias("src"))
@@ -181,7 +188,7 @@ def stage_features(requests, cand_path, out):
     stp = ART / "item_time_stats.parquet"
     if not stp.exists():
         (pl.scan_parquet(str(H.HISTORY)).select(["item_id", "event_type", "event_time_offset_us"])
-         .filter(pl.col("event_time_offset_us") > MATRIX_CUTOFF_US)  # анти-ликаж: популярность только до val-периода
+         .filter(pl.col("event_time_offset_us") < MATRIX_CUTOFF_US)  # анти-ликаж: популярность только до val-периода
          .with_columns(pl.col("event_type").replace_strict(EVENT_W, default=0.0).alias("w"))
          .with_columns((pl.col("event_time_offset_us") // H.HOUR_US).cast(pl.Int32).alias("bucket"))
          .group_by(["item_id", "bucket"]).agg(pl.col("w").sum().alias("ws"), pl.len().alias("n"))
@@ -231,14 +238,14 @@ def stage_train():
     """Обучение на срезах истории (view как anchor'ы). Requests не используются."""
     from catboost import CatBoostRanker, Pool
     reqs = H.build_history_requests()
+    if reqs.height > CFG["max_train_requests"]:
+        reqs = reqs.sample(CFG["max_train_requests"], seed=CFG["seed"])
+        print(f"train subsample (до генерации): {reqs.height:,}", flush=True)
     hc, hf = ART / "history_candidates.parquet", ART / "history_features.parquet"
     if not hc.exists():
         stage_candidates(reqs, hc)
     if not hf.exists():
         stage_features(reqs, hc, hf)
-    if reqs.height > CFG["max_train_requests"]:
-        reqs = reqs.sample(CFG["max_train_requests"], seed=CFG["seed"])
-        print(f"train subsample: {reqs.height:,}", flush=True)
     feats = (pl.scan_parquet(str(hf)).filter(pl.col("request_id").is_in(reqs["request_id"].to_list()))
              .with_columns(pl.col("request_id").cast(pl.String), pl.col("item_id").cast(pl.Int64)).collect())
     tgt = H.load_targets(reqs)
@@ -275,10 +282,10 @@ def stage_submit():
     requests = H.load_requests()
     ftmp = ART / "user_ftm.parquet"
     if not ftmp.exists():
-        (pl.scan_parquet(str(H.HISTORY)).select(["user_id", "item_id", "event_type"])
+        (pl.scan_parquet(str(H.HISTORY)).select(["user_id", "item_id", "event_type", "event_time_offset_us"])
          .filter(pl.col("event_type") == "first_text_message")
-         .select(["user_id", "item_id"]).sink_parquet(str(ftmp)))
-    ftm = pl.read_parquet(str(ftmp)).unique()
+         .select(["user_id", "item_id", "event_time_offset_us"]).sink_parquet(str(ftmp)))
+    ftm = pl.read_parquet(str(ftmp))
     model = CatBoostRanker(); model.load_model(str(ART / "ranker.cbm"))
     cand, feat = ART / "candidates.parquet", ART / "features.parquet"
     if not cand.exists():
@@ -294,11 +301,25 @@ def stage_submit():
     for bi, i in enumerate(range(0, len(ids), B)):
         br = ids[i:i + B]
         df = (fs.filter(pl.col("request_id").is_in(br)).collect()
-              .join(requests.select(["request_id", "user_id"]), on="request_id", how="left"))
+              .join(requests.select(["request_id", "user_id", "anchor_view_offset_us"]), on="request_id", how="left"))
         if df.height == 0:
+            # fallback: популярное в сегменте anchor'а
+            cat = pl.read_parquet(str(H.CATALOG))
+            pop = pl.read_parquet(str(ART / "item_popularity.parquet"))
+            seg = (cat.join(pop, on="item_id").sort("pop", descending=True)
+                   .group_by(["microcat_id", "region_id"], maintain_order=True)
+                   .agg(pl.col("item_id").head(CFG["top_k"]).alias("item_ids")).explode("item_ids"))
+            fb = (requests.filter(pl.col("request_id").is_in(br))
+                  .join(cat, left_on="anchor_item_id", right_on="item_id", how="left")
+                  .join(seg, on=["microcat_id", "region_id"], how="left")
+                  .group_by("request_id", maintain_order=True).agg(pl.col("item_ids").alias("item_ids")))
+            fb.write_parquet(parts / f"p{bi:04d}.parquet")
             continue
         df = df.with_columns(pl.lit(model.predict(df.select(FEATURE_COLS).to_pandas())).alias("score"))
-        df = df.join(ftm, on=["user_id", "item_id"], how="anti")
+        # исключаем только ПРОШЛЫЕ контакты (до anchor: offset больше), будущие таргеты не трогаем
+        past = ftm.join(df.select(["request_id", "user_id", "anchor_view_offset_us"]).unique(),
+                        on="user_id", how="inner")                  .filter(pl.col("event_time_offset_us") > pl.col("anchor_view_offset_us"))
+        df = df.join(past.select(["request_id", "item_id"]).unique(), on=["request_id", "item_id"], how="anti")
         # RRF-бленд ранга модели и cov-ранга (на валидационном срезе лучше чистой модели: 0.136 vs 0.123)
         df = (df.with_columns(pl.col("score").rank(method="ordinal", descending=True).over("request_id").alias("mr"))
               .with_columns((1.0 / (60 + pl.col("mr")) + 1.0 / (60 + pl.col("rank"))).alias("rrf")))
