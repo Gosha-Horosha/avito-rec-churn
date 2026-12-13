@@ -42,9 +42,11 @@ def load_targets(requests):
     return t.group_by("request_id").agg(pl.col("item_id").unique().alias("target_items"))
 
 
-def ndcg_at_k(rels, k=10):
+def ndcg_at_k(rels, k=10, n_targets=None):
     dcg = sum(r / math.log2(i + 2) for i, r in enumerate(rels[:k]))
-    idcg = sum(1 / math.log2(i + 2) for i in range(min(k, sum(1 for r in rels if r > 0))))
+    # IDCG считаем по числу таргетов запроса (а не по числу найденных в выдаче)
+    n_rel = n_targets if n_targets is not None else sum(1 for r in rels if r > 0)
+    idcg = sum(1 / math.log2(i + 2) for i in range(min(k, n_rel)))
     return dcg / idcg if idcg else 0.0
 
 
@@ -59,7 +61,7 @@ def evaluate(preds, targets, k=10, only_with_target=True):
 
 
 def evaluate_q(items, target_set, k=10):
-    return ndcg_at_k([1 if i in target_set else 0 for i in items], k)
+    return ndcg_at_k([1 if i in target_set else 0 for i in items], k, n_targets=len(target_set))
 
 
 def build_history_requests():

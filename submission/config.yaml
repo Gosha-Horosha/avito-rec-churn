@@ -6,6 +6,9 @@ submissions_dir: ../submissions
 # Время: меньше event_time_offset_us = позже; таргет = ftm в 24ч после anchor
 target_window_us: 86400000000
 
+# Анти-ликаж: матрицы считаем только по событиям раньше последних 6 дней (val-период)
+matrix_cutoff_days: 6
+
 # Co-visitation
 cov_user_chunk: 100000
 pair_skip: 2

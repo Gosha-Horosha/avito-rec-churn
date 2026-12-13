@@ -7,6 +7,7 @@ import polars as pl
 import helpers as H
 
 CFG = H.CFG
+MATRIX_CUTOFF_US = -CFG["matrix_cutoff_days"] * 24 * 3600 * 1_000_000  # offset границы: позже него — val-период, в матрицы не включаем
 ART = H.ART
 SUB = Path(CFG["submissions_dir"])
 EVENT_W = {"view": 1.0, "favorite": 5.0, "first_text_message": 10.0}
@@ -22,7 +23,8 @@ def stage_cov():
     anchors = pl.concat([pl.read_parquet(str(H.REQUESTS), columns=["anchor_item_id"]),
                          pl.read_parquet(str(H.REQUESTS_EXTRA), columns=["anchor_item_id"])]).unique()
     cat_ids = pl.read_parquet(str(H.CATALOG), columns=["item_id"])
-    (pl.scan_parquet(str(H.HISTORY)).select(["item_id", "event_type"])
+    (pl.scan_parquet(str(H.HISTORY)).select(["item_id", "event_type", "event_time_offset_us"])
+     .filter(pl.col("event_time_offset_us") > MATRIX_CUTOFF_US)  # анти-ликаж: без val-периода
      .join(cat_ids.lazy(), on="item_id", how="semi")
      .with_columns(pl.col("event_type").replace_strict(EVENT_W, default=0.0).alias("w"))
      .group_by("item_id").agg(pl.col("w").sum().alias("pop"))
@@ -36,6 +38,7 @@ def stage_cov():
     for ci in range(0, len(users), ch):
         uc = users[ci:ci + ch]
         h = (pl.scan_parquet(str(H.HISTORY)).select(["user_id", "item_id", "event_type", "event_time_offset_us"])
+             .filter(pl.col("event_time_offset_us") > MATRIX_CUTOFF_US)  # анти-ликаж
              .join(cat_ids.lazy(), on="item_id", how="semi")
              .filter(pl.col("user_id").is_in(uc))
              .with_columns(pl.col("event_type").replace_strict(EVENT_W, default=0.0).cast(pl.Float32).alias("w"))
@@ -178,6 +181,7 @@ def stage_features(requests, cand_path, out):
     stp = ART / "item_time_stats.parquet"
     if not stp.exists():
         (pl.scan_parquet(str(H.HISTORY)).select(["item_id", "event_type", "event_time_offset_us"])
+         .filter(pl.col("event_time_offset_us") > MATRIX_CUTOFF_US)  # анти-ликаж: популярность только до val-периода
          .with_columns(pl.col("event_type").replace_strict(EVENT_W, default=0.0).alias("w"))
          .with_columns((pl.col("event_time_offset_us") // H.HOUR_US).cast(pl.Int32).alias("bucket"))
          .group_by(["item_id", "bucket"]).agg(pl.col("w").sum().alias("ws"), pl.len().alias("n"))
