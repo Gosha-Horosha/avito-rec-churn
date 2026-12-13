@@ -442,11 +442,11 @@ def stage_covisitation(user_chunk: int = 100_000) -> None:
 
 # ============================== STAGE 2: CANDIDATES ==============================
 
-def _build_user_recent(requests: pl.DataFrame) -> pl.LazyFrame:
+def _build_user_recent(requests: pl.DataFrame, path: Path = USER_RECENT) -> pl.LazyFrame:
     """(request_id, u_item) — последние USER_HIST_ITEMS айтемов юзера строго ДО anchor.
     offset больше = событие позже; сортируем по offset по убыванию и берём head = самые поздние."""
-    if USER_RECENT.exists():
-        return pl.scan_parquet(str(USER_RECENT))
+    if path.exists():
+        return pl.scan_parquet(str(path))
     req_u = requests.select(["request_id", "user_id", "anchor_view_offset_us"])
     (pl.scan_parquet(HISTORY)
      .select(["user_id", "item_id", "event_time_offset_us"])
@@ -456,9 +456,9 @@ def _build_user_recent(requests: pl.DataFrame) -> pl.LazyFrame:
      .group_by("request_id", maintain_order=True)
      .agg(pl.col("item_id").head(USER_HIST_ITEMS).alias("u_item"))
      .explode("u_item")
-     .sink_parquet(str(USER_RECENT)))
-    print(f"user_recent -> {USER_RECENT}", flush=True)
-    return pl.scan_parquet(str(USER_RECENT))
+     .sink_parquet(str(path)))
+    print(f"user_recent -> {path}", flush=True)
+    return pl.scan_parquet(str(path))
 
 
 def stage_candidates(requests: pl.DataFrame | None = None, out: Path = CANDIDATES) -> None:
@@ -494,7 +494,8 @@ def stage_candidates(requests: pl.DataFrame | None = None, out: Path = CANDIDATE
 
     # cov матрица в ориентации "u_item -> соседи" для 2-hop канала
     cov_u = cov_pw.rename({"item_id": "u_item", "neighbor_id": "item_id"})
-    user_recent = _build_user_recent(requests)
+    ur_path = out.parent / (out.stem + "_user_recent.parquet")
+    user_recent = _build_user_recent(requests, ur_path)
 
     BATCH = 25_000
     parts_dir = out.parent / (out.stem + "_parts")
