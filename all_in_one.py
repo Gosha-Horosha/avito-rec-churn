@@ -738,6 +738,12 @@ def stage_train(requests: pl.DataFrame, features_path: Path = FEATURES,
     n_rid = (feats.select("request_id").unique()
              .join(tgt_ex.select("request_id").unique(), on="request_id", how="inner").height)
     print(f"пересечение по request_id: {n_rid:,}", flush=True)
+    print("feats по source:", feats.group_by("source").len().sort("source").rows(), flush=True)
+    rid0 = tgt_ex["request_id"][0]
+    t0 = tgt_ex.filter(pl.col("request_id") == rid0)["item_id"].to_list()
+    f0 = set(feats.filter(pl.col("request_id") == rid0)["item_id"].to_list())
+    print(f"request {rid0}: targets={t0}, кандидатов={len(f0)}, "
+          f"таргеты в кандидатах: {[t in f0 for t in t0]}", flush=True)
     feats = (feats.join(tgt_ex, on=["request_id", "item_id"], how="left")
              .with_columns(pl.col("label").fill_null(0).cast(pl.Int8)))
     print(f"positives: {feats['label'].sum():,} / {feats.height:,}", flush=True)
