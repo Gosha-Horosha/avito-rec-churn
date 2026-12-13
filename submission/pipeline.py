@@ -145,7 +145,7 @@ def stage_candidates(requests, out):
               .select("request_id", "item_id", "cov_score", "cov_session", "cov_day", "rank", pl.lit("2hop").alias("source")))
         c3 = (b.join(ub.select(["request_id", "u_item"]), on="request_id").rename({"u_item": "item_id"}).pipe(ok)
               .unique(subset=["request_id", "item_id"])
-              .with_columns(pl.lit(1).alias("rank"), pl.lit(0.0).alias("cov_score"),
+              .with_columns(pl.lit(1, dtype=pl.UInt32).alias("rank"), pl.lit(0.0).alias("cov_score"),
                             pl.lit(0.0).alias("cov_session"), pl.lit(0.0).alias("cov_day"), pl.lit("hist").alias("source"))
               .select("request_id", "item_id", "cov_score", "cov_session", "cov_day", "rank", "source"))
         c4 = (b.join(seg_pop, left_on=["smc", "sreg"], right_on=["microcat_id", "region_id"], how="left")
