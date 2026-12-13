@@ -85,7 +85,7 @@ def _user_recent(requests, path):
      .filter(pl.col("event_time_offset_us") > pl.col("anchor_view_offset_us"))  # до anchor: offset больше
      .sort(["request_id", "event_time_offset_us"])  # offset меньше = позже, head = свежие
      .group_by("request_id", maintain_order=True)
-     .agg(pl.col("item_id").head(CFG["user_hist_items"]).alias("u")).explode("u")
+     .agg(pl.col("item_id").head(CFG["user_hist_items"]).alias("u_item")).explode("u_item")
      .sink_parquet(str(path)))
     return pl.scan_parquet(str(path))
 
@@ -136,7 +136,7 @@ def stage_candidates(requests, out):
                    pl.col("cov_day").max().alias("cov_day"))
               .with_columns(pl.col("cov_score").rank(method="ordinal", descending=True).over("request_id").alias("rank"))
               .select("request_id", "item_id", "cov_score", "cov_session", "cov_day", "rank", pl.lit("2hop").alias("source")))
-        c3 = (b.join(ub.select(["request_id", "u"]), on="request_id").rename({"u": "item_id"}).pipe(ok)
+        c3 = (b.join(ub.select(["request_id", "u_item"]), on="request_id").rename({"u_item": "item_id"}).pipe(ok)
               .unique(subset=["request_id", "item_id"])
               .with_columns(pl.lit(1).alias("rank"), pl.lit(0.0).alias("cov_score"),
                             pl.lit(0.0).alias("cov_session"), pl.lit(0.0).alias("cov_day"), pl.lit("hist").alias("source"))
