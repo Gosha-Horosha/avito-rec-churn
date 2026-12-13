@@ -301,7 +301,7 @@ def stage_submit():
     for bi, i in enumerate(range(0, len(ids), B)):
         br = ids[i:i + B]
         df = (fs.filter(pl.col("request_id").is_in(br)).collect()
-              .join(requests.select(["request_id", "user_id", "anchor_view_offset_us"]), on="request_id", how="left"))
+              .join(requests.select(["request_id", "user_id", "anchor_item_id", "anchor_view_offset_us"]), on="request_id", how="left"))
         if df.height == 0:
             # fallback: популярное в сегменте anchor'а
             cat = pl.read_parquet(str(H.CATALOG))
@@ -312,6 +312,7 @@ def stage_submit():
             fb = (requests.filter(pl.col("request_id").is_in(br))
                   .join(cat, left_on="anchor_item_id", right_on="item_id", how="left")
                   .join(seg, on=["microcat_id", "region_id"], how="left")
+                  .filter(pl.col("item_ids") != pl.col("anchor_item_id"))
                   .group_by("request_id", maintain_order=True).agg(pl.col("item_ids").alias("item_ids")))
             fb.write_parquet(parts / f"p{bi:04d}.parquet")
             continue
@@ -320,6 +321,7 @@ def stage_submit():
         past = ftm.filter(pl.col("user_id").is_in(df["user_id"].unique().to_list())).join(df.select(["request_id", "user_id", "anchor_view_offset_us"]).unique(),
                         on="user_id", how="inner")                  .filter(pl.col("event_time_offset_us") > pl.col("anchor_view_offset_us"))
         df = df.join(past.select(["request_id", "item_id"]).unique(), on=["request_id", "item_id"], how="anti")
+        df = df.filter(pl.col("item_id") != pl.col("anchor_item_id"))  # anchor запрещён
         # RRF-бленд ранга модели и cov-ранга (на валидационном срезе лучше чистой модели: 0.136 vs 0.123)
         df = (df.with_columns(pl.col("score").rank(method="ordinal", descending=True).over("request_id").alias("mr"))
               .with_columns((1.0 / (60 + pl.col("mr")) + 1.0 / (60 + pl.col("rank"))).alias("rrf")))
