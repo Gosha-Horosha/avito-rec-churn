@@ -7,7 +7,6 @@ submission/
 ├── helpers.py     # загрузка данных, таргеты, метрики NDCG/Recall
 ├── pipeline.py    # стадии: cov → кандидаты → фичи → обучение → submit
 ├── run.ipynb      # тонкий запуск: конфиг из yaml, затем стадии по клеткам
-├── pipeline_full.ipynb  # полный ноутбук с EDA и всеми функциями inline (для разбора)
 └── requirements.txt
 ```
 
@@ -15,6 +14,7 @@ submission/
 ```bash
 cd submission
 pip install -r requirements.txt
+# ноутбук-разбор: ../notebooks/pipeline.ipynb (вне релиза)
 # либо: jupyter, открыть run.ipynb и Run All
 # либо: python -c "import pipeline as P; P.stage_cov(); P.stage_train(); P.stage_submit()"
 ```
