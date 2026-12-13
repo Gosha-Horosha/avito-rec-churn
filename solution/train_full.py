@@ -29,6 +29,13 @@ def main():
     tx = (tgt.with_columns(pl.col("request_id").cast(pl.String)).explode("target_items")
           .select("request_id", pl.col("target_items").cast(pl.Int64).alias("item_id"))
           .with_columns(pl.lit(1).alias("label")).unique(subset=["request_id", "item_id"]))
+    print("feats dtypes:", feats.schema, flush=True)
+    print("tx dtypes:", tx.schema, "tx rows:", tx.height, flush=True)
+    print("sample feats:", feats.select(["request_id", "item_id"]).head(3).rows(),
+          "sample tx:", tx.select(["request_id", "item_id"]).head(3).rows(), flush=True)
+    n_pair = (feats.select(["request_id", "item_id"]).unique()
+              .join(tx.select(["request_id", "item_id"]), on=["request_id", "item_id"], how="inner").height)
+    print(f"пересечение пар (request_id,item_id): {n_pair:,} из {tx.height:,}", flush=True)
     feats = feats.join(tx, on=["request_id", "item_id"], how="left") \
                  .with_columns(pl.col("label").fill_null(0).cast(pl.Int8))
     print(f"positives: {feats['label'].sum():,} / {feats.height:,}", flush=True)
