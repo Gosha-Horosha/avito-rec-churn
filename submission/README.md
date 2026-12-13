@@ -1,18 +1,23 @@
 # Решение — Avito i2i рекомендации
 
-Two-stage: co-visitation матрица → 4 канала кандидатов (cov/2hop/hist/pop, топ-100) → фичи строго до anchor → CatBoost (YetiRank) → топ-10.
+## Структура
+```
+submission/
+├── config.yaml    # все параметры (пути, окна, лимиты, сид)
+├── helpers.py     # загрузка данных, таргеты, метрики NDCG/Recall
+├── pipeline.py    # стадии: cov → кандидаты → фичи → обучение → submit
+├── run.ipynb      # тонкий запуск: конфиг из yaml, затем стадии по клеткам
+└── requirements.txt
+```
 
 ## Запуск
 ```bash
+cd submission
 pip install -r requirements.txt
-# открыть pipeline.ipynb и выполнить все клетки (Run All)
-# данные лежат в ../public_dataset (catalog/history/requests/requests_extra.parquet)
+# либо: jupyter, открыть run.ipynb и Run All
+# либо: python -c "import pipeline as P; P.stage_cov(); P.stage_train(); P.stage_submit()"
 ```
+Данные — в `../public_dataset/`, артефакты кэшируются в `../artifacts/`, выход — `../submissions/answer.csv` + `answer_extra.csv`.
 
-Выход: `../submissions/answer.csv` (31 038 запросов, для Stepik) и `answer_extra.csv`.
-
-## Ключевые моменты
-- Меньше `event_time_offset_us` = позже; таргет = ftm в 24ч после anchor (`event_off < anchor_off`).
-- Все фичи строго до anchor (`event_off > anchor_off`) — без ликажа.
-- Обучение ранкера — на псевдо-запросах из истории (на реальных requests наблюдаемых таргетов мало).
-- Локально на val: NDCG@10 ≈ 0.39 (псевдо-val), Recall@100 каналов ≈ 0.64 (oracle UNION).
+## Подход
+Co-visitation матрица (чанками по юзерам) → 4 канала кандидатов (cov/2hop/hist/pop, топ-100) → фичи строго до anchor → CatBoost (YetiRank), обученный на срезах истории (view как anchor'ы, time split). Requests — только на финальном submit. Метрика: NDCG@10 (per-query mean, IDCG=min(10,|R_q|)). Время: меньше offset = позже; таргет = ftm в 24ч после anchor. Воспроизводимость: seed=42 в config.yaml.
