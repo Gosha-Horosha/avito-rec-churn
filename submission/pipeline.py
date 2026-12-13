@@ -319,6 +319,7 @@ def stage_submit():
         df = df.with_columns(pl.lit(model.predict(df.select(FEATURE_COLS).to_pandas())).alias("score"))
         # исключаем только ПРОШЛЫЕ контакты (до anchor: offset больше), будущие таргеты не трогаем
         past = ftm  # все ftm юзера из истории = past contacts (без временного фильтра)
+        df = df.join(past.select(["user_id", "item_id"]).unique(), on=["user_id", "item_id"], how="anti")
         df = df.filter(pl.col("item_id") != pl.col("anchor_item_id"))  # anchor запрещён
         # RRF-бленд ранга модели и cov-ранга (на валидационном срезе лучше чистой модели: 0.136 vs 0.123)
         df = (df.with_columns(pl.col("score").rank(method="ordinal", descending=True).over("request_id").alias("mr"))
