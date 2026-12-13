@@ -331,13 +331,17 @@ def stage_submit():
          .agg(pl.col("item_id").head(CFG["top_k"]).alias("item_ids"))
          .write_parquet(parts / f"p{bi:04d}.parquet"))
     allp = pl.scan_parquet(str(parts / "*.parquet")).collect()
-    # финальная очистка прямо здесь: выкидываем anchor и past-ftm из каждой строки
+    # финальная очистка прямо здесь: anchor, past-ftm и уже просмотренные юзером
     req_u = requests.select(["request_id", "user_id", "anchor_item_id"])
     ftm_ui = ftm.select(["user_id", "item_id"]).unique()
+    viewed = (pl.scan_parquet(str(H.HISTORY)).select(["user_id", "item_id", "event_type"])
+              .filter(pl.col("event_type") == "view")
+              .select(["user_id", "item_id"]).collect().unique())
     allp = (allp.join(req_u, on="request_id", how="left")
             .explode("item_ids")
             .filter(pl.col("item_ids") != pl.col("anchor_item_id"))
             .join(ftm_ui, left_on=["user_id", "item_ids"], right_on=["user_id", "item_id"], how="anti")
+            .join(viewed, left_on=["user_id", "item_ids"], right_on=["user_id", "item_id"], how="anti")
             .group_by("request_id", maintain_order=True)
             .agg(pl.col("item_ids").alias("item_ids")))
     main_ids = set(pl.read_parquet(str(H.REQUESTS))["request_id"].to_list())
