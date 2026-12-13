@@ -723,11 +723,15 @@ def stage_train(requests: pl.DataFrame, features_path: Path = FEATURES,
              .with_columns(pl.col("request_id").cast(pl.String))
              .collect())
     targets = load_targets(requests)
+    print(f"targets: {targets.height:,} requests with target, "
+          f"{targets['target_items'].list.len().sum():,} target pairs", flush=True)
     tgt_ex = (targets.with_columns(pl.col("request_id").cast(pl.String))
               .explode("target_items")
-              .select(pl.col("request_id"), pl.col("target_items").alias("item_id"))
+              .select(pl.col("request_id"), pl.col("target_items").cast(pl.Int64).alias("item_id"))
               .with_columns(pl.lit(1).alias("label"))
               .unique(subset=["request_id", "item_id"]))
+    feats = feats.with_columns(pl.col("item_id").cast(pl.Int64))
+    print(f"feats dtypes: {dict(zip(feats.columns, feats.dtypes))}", flush=True)
     feats = (feats.join(tgt_ex, on=["request_id", "item_id"], how="left")
              .with_columns(pl.col("label").fill_null(0).cast(pl.Int8)))
     print(f"positives: {feats['label'].sum():,} / {feats.height:,}", flush=True)
@@ -752,7 +756,7 @@ def stage_train(requests: pl.DataFrame, features_path: Path = FEATURES,
     va_pool = Pool(val.select(FEATURE_COLS).to_pandas(), val["label"].to_numpy(),
                    group_id=val["request_id"].to_numpy(), cat_features=CAT_FEATURES)
 
-    model = CatBoostRanker(iterations=500, learning_rate=0.1, depth=6, loss_function="YetiRank",
+    model = CatBoostRanker(iterations=300, learning_rate=0.1, depth=6, loss_function="YetiRank",
                            eval_metric="NDCG:top=10", random_seed=42, verbose=50,
                            early_stopping_rounds=50)
     model.fit(tr_pool, eval_set=va_pool)
