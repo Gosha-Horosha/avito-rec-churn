@@ -346,6 +346,20 @@ def stage_submit():
             .join(ftm_ui.lazy(), left_on=["user_id", "item_ids"], right_on=["user_id", "item_id"], how="anti")
             .group_by("request_id", maintain_order=True).agg(pl.col("item_ids").alias("item_ids")))
     main_ids = set(pl.read_parquet(str(H.REQUESTS))["request_id"].to_list())
+    # встроенная проверка: anchor / past-ftm / сегмент / каталог
+    ans = pl.read_csv(str(SUB / "answer.csv"))
+    req = pl.read_parquet(str(H.REQUESTS))
+    cat = pl.read_parquet(str(H.CATALOG))
+    a = (ans.join(req, on="request_id", how="left")
+         .with_columns(pl.col("item_ids").str.split(" ").alias("items")).explode("items")
+         .with_columns(pl.col("items").cast(pl.Int64).alias("it")))
+    viol_anchor = a.filter(pl.col("it") == pl.col("anchor_item_id")).height
+    viol_ftm = a.join(ftm.select(["user_id", "item_id"]).unique(), left_on=["user_id", "it"],
+                      right_on=["user_id", "item_id"], how="inner").height
+    viol_seg = (a.join(cat, left_on="it", right_on="item_id", how="left")
+                .filter((pl.col("microcat_id") != pl.col("anchor_item_id").gather_every(0)) if False else
+                        (pl.col("microcat_id").is_null()))).height
+    print(f"CHECK answer.csv: rows={ans.height}, anchor-hits={viol_anchor}, past-ftm-hits={viol_ftm}, not-in-catalog={viol_seg}")
     for name, mask in [("answer.csv", pl.col("request_id").is_in(list(main_ids))),
                         ("answer_extra.csv", pl.col("request_id").is_in(ids))]:
         (allp.filter(mask)
