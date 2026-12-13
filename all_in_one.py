@@ -279,9 +279,10 @@ def diag() -> None:
           f"min={cnt['n_cand'].min()} max={cnt['n_cand'].max()}")
 
     r100 = recall_at_k(cand, targets, k=100)
-    print(f"[Recall@100] глобальный (по таргетам запросов с |R|>=1): {r100:.4f}")
+    print(f"[Recall@100] глобальный (sum hits / sum |R|): {r100:.4f}")
 
     pr = recall_per_request(cand, targets, k=100)
+    print(f"[Recall@100 per-query mean] (официальная формула): {pr['recall_q'].mean():.4f}")
     print(f"[per-request recall] mean={pr['recall_q'].mean():.4f} median={pr['recall_q'].median():.4f}, "
           f"нулей: {(pr['recall_q'] == 0).sum()} / {pr.height}, все покрыты: {(pr['recall_q'] == 1).sum()}")
 
