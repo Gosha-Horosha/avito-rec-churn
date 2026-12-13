@@ -291,6 +291,12 @@ def stage_train():
     tx = (tgt.with_columns(pl.col("request_id").cast(pl.String)).explode("target_items")
           .select("request_id", pl.col("target_items").cast(pl.Int64).alias("item_id"), "rel_max")
           .group_by(["request_id", "item_id"]).agg(pl.col("rel_max").max().alias("label")))
+    feats = feats.with_columns(pl.col("item_id").cast(pl.Int64))
+    print(f"targets: {tgt.height:,} req, {tgt['target_items'].list.len().sum():,} pairs; "
+          f"feats request_id dtype={feats.schema['request_id']}, tgt dtype={tgt.schema['request_id']}", flush=True)
+    n_rid = (feats.select("request_id").unique()
+             .join(tx.select("request_id").unique(), on="request_id", how="inner").height)
+    print(f"пересечение по request_id: {n_rid:,}", flush=True)
     feats = feats.join(tx, on=["request_id", "item_id"], how="left") \
                  .with_columns(pl.col("label").fill_null(0).cast(pl.Int8))
     print(f"positives: {(feats['label'] >= 1).sum():,} (ftm: {(feats['label'] == 2).sum():,}) / {feats.height:,}", flush=True)
