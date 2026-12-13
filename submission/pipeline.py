@@ -346,6 +346,13 @@ def stage_submit():
             .join(ftm_ui.lazy(), left_on=["user_id", "item_ids"], right_on=["user_id", "item_id"], how="anti")
             .group_by("request_id", maintain_order=True).agg(pl.col("item_ids").alias("item_ids")))
     main_ids = set(pl.read_parquet(str(H.REQUESTS))["request_id"].to_list())
+    for name, mask in [("answer.csv", pl.col("request_id").is_in(list(main_ids))),
+                        ("answer_extra.csv", pl.col("request_id").is_in(ids))]:
+        (allp.filter(mask)
+         .select(["request_id", pl.col("item_ids").list.eval(pl.element().cast(pl.String)).list.join(" ").alias("item_ids")])
+         .collect().sort("request_id").write_csv(str(SUB / name)))
+        print(f"saved {SUB / name}", flush=True)
+
     # встроенная проверка: anchor / past-ftm / сегмент / каталог
     ans = pl.read_csv(str(SUB / "answer.csv"))
     req = pl.read_parquet(str(H.REQUESTS))
@@ -360,9 +367,4 @@ def stage_submit():
                 .filter((pl.col("microcat_id") != pl.col("anchor_item_id").gather_every(0)) if False else
                         (pl.col("microcat_id").is_null()))).height
     print(f"CHECK answer.csv: rows={ans.height}, anchor-hits={viol_anchor}, past-ftm-hits={viol_ftm}, not-in-catalog={viol_seg}")
-    for name, mask in [("answer.csv", pl.col("request_id").is_in(list(main_ids))),
-                        ("answer_extra.csv", pl.col("request_id").is_in(ids))]:
-        (allp.filter(mask)
-         .select(["request_id", pl.col("item_ids").list.eval(pl.element().cast(pl.String)).list.join(" ").alias("item_ids")])
-         .collect().sort("request_id").write_csv(str(SUB / name)))
-        print(f"saved {SUB / name}", flush=True)
+
