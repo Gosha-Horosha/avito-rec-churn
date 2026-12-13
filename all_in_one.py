@@ -848,8 +848,14 @@ def stage_train_pseudo(n_users: int = 200_000, n_anchors: int = 2_000_000,
     pseudo = build_pseudo_requests(n_users, n_anchors, seed)
     pseudo.write_parquet(PSEUDO_REQUESTS)
     print(f"pseudo requests: {pseudo.height:,} -> {PSEUDO_REQUESTS}", flush=True)
-    stage_candidates(pseudo, out=PSEUDO_CANDIDATES)
-    stage_features(pseudo, PSEUDO_CANDIDATES, PSEUDO_FEATURES, PSEUDO_HIST_REQ)
+    if not PSEUDO_CANDIDATES.exists():
+        stage_candidates(pseudo, out=PSEUDO_CANDIDATES)
+    else:
+        print(f"pseudo candidates уже есть: {PSEUDO_CANDIDATES}", flush=True)
+    if not PSEUDO_FEATURES.exists():
+        stage_features(pseudo, PSEUDO_CANDIDATES, PSEUDO_FEATURES, PSEUDO_HIST_REQ)
+    else:
+        print(f"pseudo features уже есть: {PSEUDO_FEATURES}", flush=True)
     stage_train(pseudo, PSEUDO_FEATURES, val_frac=val_frac, split="time", max_requests=400_000)
 
 
