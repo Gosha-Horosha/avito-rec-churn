@@ -331,9 +331,9 @@ def stage_submit():
          .agg(pl.col("item_id").head(CFG["top_k"]).alias("item_ids"))
          .write_parquet(parts / f"p{bi:04d}.parquet"))
     allp = pl.scan_parquet(str(parts / "*.parquet")).collect()
+    # финальная очистка прямо здесь: выкидываем anchor и past-ftm из каждой строки
     req_u = requests.select(["request_id", "user_id", "anchor_item_id"])
     ftm_ui = ftm.select(["user_id", "item_id"]).unique()
-    # финальная страховка (eager): выкидываем anchor и past-ftm из всех строк
     allp = (allp.join(req_u, on="request_id", how="left")
             .explode("item_ids")
             .filter(pl.col("item_ids") != pl.col("anchor_item_id"))
