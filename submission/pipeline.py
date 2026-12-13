@@ -345,7 +345,7 @@ def stage_submit():
                         ("answer_extra.csv", pl.col("request_id").is_in(ids))]:
         (allp.filter(mask)
          .select(["request_id", pl.col("item_ids").list.eval(pl.element().cast(pl.String)).list.join(" ").alias("item_ids")])
-         .collect().sort("request_id").write_csv(str(SUB / name)))
+         .sort("request_id").write_csv(str(SUB / name)))
         print(f"saved {SUB / name}", flush=True)
 
     # встроенная проверка: anchor / past-ftm / сегмент / каталог
