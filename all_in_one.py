@@ -719,14 +719,17 @@ def stage_train(requests: pl.DataFrame, features_path: Path = FEATURES,
     req_ids = requests["request_id"].to_list()
 
     feats = (pl.scan_parquet(str(features_path))
-             .filter(pl.col("request_id").is_in(req_ids)).collect())
+             .filter(pl.col("request_id").is_in(req_ids))
+             .with_columns(pl.col("request_id").cast(pl.String))
+             .collect())
     targets = load_targets(requests)
-    tgt_map = dict(zip(targets["request_id"].to_list(), targets["target_items"].to_list()))
-    feats = feats.with_columns(
-        pl.col("request_id").map_elements(lambda rid: pl.Series(tgt_map.get(rid, [])),
-                                          return_dtype=pl.List(pl.Int64)).alias("target_items")
-    ).with_columns(pl.col("item_id").is_in(pl.col("target_items")).cast(pl.Int8).alias("label")) \
-     .drop("target_items")
+    tgt_ex = (targets.with_columns(pl.col("request_id").cast(pl.String))
+              .explode("target_items")
+              .select(pl.col("request_id"), pl.col("target_items").alias("item_id"))
+              .with_columns(pl.lit(1).alias("label"))
+              .unique(subset=["request_id", "item_id"]))
+    feats = (feats.join(tgt_ex, on=["request_id", "item_id"], how="left")
+             .with_columns(pl.col("label").fill_null(0).cast(pl.Int8)))
     print(f"positives: {feats['label'].sum():,} / {feats.height:,}", flush=True)
 
     if split == "time":
@@ -739,14 +742,15 @@ def stage_train(requests: pl.DataFrame, features_path: Path = FEATURES,
         uniq = np.array(req_ids)
         rng.shuffle(uniq)
         val_ids = set(uniq[:int(len(uniq) * val_frac)].tolist())
-    is_val = feats["request_id"].map_elements(lambda r: r in val_ids, return_dtype=pl.Boolean)
+    is_val = feats["request_id"].is_in(list(val_ids))
     train, val = feats.filter(~is_val), feats.filter(is_val)
     print(f"split={split}: train {train.height:,} pairs, val {val.height:,} pairs", flush=True)
 
+    CAT_FEATURES = ["source"]
     tr_pool = Pool(train.select(FEATURE_COLS).to_pandas(), train["label"].to_numpy(),
-                   group_id=train["request_id"].to_numpy())
+                   group_id=train["request_id"].to_numpy(), cat_features=CAT_FEATURES)
     va_pool = Pool(val.select(FEATURE_COLS).to_pandas(), val["label"].to_numpy(),
-                   group_id=val["request_id"].to_numpy())
+                   group_id=val["request_id"].to_numpy(), cat_features=CAT_FEATURES)
 
     model = CatBoostRanker(iterations=500, learning_rate=0.1, depth=6, loss_function="YetiRank",
                            eval_metric="NDCG:top=10", random_seed=42, verbose=50,
