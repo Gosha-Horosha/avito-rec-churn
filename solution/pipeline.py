@@ -199,8 +199,8 @@ def stage_candidates(requests=None, out=None):
     print(f"candidates -> {out}")
 
 
-FEATURE_COLS = ["cov_score", "cs", "cd", "rrf", "source", "pop_at_anchor", "n_events_at_anchor",
-                "user_viewed", "user_faved", "same_location"]
+FEATURE_COLS = ["cov_score", "cov_session", "cov_day", "rank", "source", "pop_at_anchor",
+                "n_events_at_anchor", "user_viewed", "user_faved", "same_location"]
 
 
 def stage_features(requests, cand_path, out):
@@ -287,10 +287,10 @@ def stage_train():
         pseudo = pseudo.sample(CFG["max_train_requests"], seed=CFG["seed"])
     feats = (pl.scan_parquet(str(pf)).filter(pl.col("request_id").is_in(pseudo["request_id"].to_list()))
              .with_columns(pl.col("request_id").cast(pl.String)).collect())
-    tgt = load_targets(pseudo, graded=True)
+    tgt = load_targets(pseudo)  # бинарный ftm-таргет (проверено: positives в тысячи)
     tx = (tgt.with_columns(pl.col("request_id").cast(pl.String)).explode("target_items")
-          .select("request_id", pl.col("target_items").cast(pl.Int64).alias("item_id"), "rel_max")
-          .group_by(["request_id", "item_id"]).agg(pl.col("rel_max").max().alias("label")))
+          .select("request_id", pl.col("target_items").cast(pl.Int64).alias("item_id"))
+          .with_columns(pl.lit(1).alias("label")).unique(subset=["request_id", "item_id"]))
     feats = feats.with_columns(pl.col("item_id").cast(pl.Int64))
     print(f"targets: {tgt.height:,} req, {tgt['target_items'].list.len().sum():,} pairs; "
           f"feats request_id dtype={feats.schema['request_id']}, tgt dtype={tgt.schema['request_id']}", flush=True)

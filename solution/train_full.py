@@ -25,14 +25,13 @@ def main():
              .with_columns(pl.col("request_id").cast(pl.String),
                            pl.col("item_id").cast(pl.Int64))
              .collect())
-    tgt = P.load_targets(pseudo, graded=True)
-    tx = (tgt.with_columns(pl.col("request_id").cast(pl.String))
-          .explode("target_items")
-          .select("request_id", pl.col("target_items").cast(pl.Int64).alias("item_id"), "rel_max")
-          .group_by(["request_id", "item_id"]).agg(pl.col("rel_max").max().alias("label")))
+    tgt = P.load_targets(pseudo)  # бинарный ftm-таргет
+    tx = (tgt.with_columns(pl.col("request_id").cast(pl.String)).explode("target_items")
+          .select("request_id", pl.col("target_items").cast(pl.Int64).alias("item_id"))
+          .with_columns(pl.lit(1).alias("label")).unique(subset=["request_id", "item_id"]))
     feats = feats.join(tx, on=["request_id", "item_id"], how="left") \
                  .with_columns(pl.col("label").fill_null(0).cast(pl.Int8))
-    print(f"positives: {(feats['label'] >= 1).sum():,} (ftm: {(feats['label'] == 2).sum():,}) / {feats.height:,}", flush=True)
+    print(f"positives: {feats['label'].sum():,} / {feats.height:,}", flush=True)
     ordered = pseudo.sort("anchor_view_offset_us", descending=False)["request_id"].to_list()
     val_ids = set(ordered[:int(len(ordered) * CFG["val_frac"])])
     isv = feats["request_id"].is_in(list(val_ids))
