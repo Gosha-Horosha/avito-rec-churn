@@ -321,6 +321,7 @@ def diag() -> None:
         .select(["user_id", "item_id", "event_time_offset_us"])
         .join(requests.select(["request_id", "user_id", "anchor_view_offset_us"]).lazy(), on="user_id")
         .filter(pl.col("event_time_offset_us") > pl.col("anchor_view_offset_us"))
+        # unique AFTER join с request_id: иначе "до anchor" схлопнется в "до любого anchor юзера" (инфляция канала A)
         .select("request_id", "user_id", "item_id")
         .unique()
         .collect()
@@ -467,7 +468,7 @@ def stage_candidates(requests: pl.DataFrame | None = None, out: Path = CANDIDATE
     сами айтемы истории юзера -> fallback популярное в сегменте.
     Фильтры: активные, та же microcat+region, не anchor. До N_CANDIDATES на запрос."""
     ARTIFACTS_DIR.mkdir(exist_ok=True)
-    requests = requests if requests is not None else load_requests()
+    requests = requests if requests is not None else load_requests()  # псевдо-запросы передаём явно (свой кэш user_recent)
     catalog = pl.read_parquet(CATALOG)
     req_seg = (
         requests.join(catalog.select(["item_id", "microcat_id", "region_id"]),
@@ -495,7 +496,7 @@ def stage_candidates(requests: pl.DataFrame | None = None, out: Path = CANDIDATE
 
     # cov матрица в ориентации "u_item -> соседи" для 2-hop канала
     cov_u = cov_pw.rename({"item_id": "u_item", "neighbor_id": "item_id"})
-    ur_path = out.parent / (out.stem + "_user_recent.parquet")
+    # отдельный user_recent на набор запросов: иначе кэш от реальных requests молча даст пустой 2hop/hist для псевдо
     user_recent = _build_user_recent(requests, ur_path)
 
     BATCH = 25_000
@@ -867,6 +868,7 @@ def build_pseudo_requests(n_users: int = 200_000, n_anchors: int = 2_000_000, se
          .collect())
     views = h.filter(pl.col("event_type") == "view")
     return (views.sample(min(n_anchors, views.height), seed=seed)
+            # request_id как String: в requests он String, иначе join с артефактами даст 0 совпадений
             .select(pl.int_range(0, pl.len()).cast(pl.String).alias("request_id"), "user_id",
                     pl.col("item_id").alias("anchor_item_id"),
                     pl.col("event_time_offset_us").alias("anchor_view_offset_us")))
