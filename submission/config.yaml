@@ -23,6 +23,7 @@ user_hist_items: 20
 segment_pop_top: 200
 batch_requests: 25000
 batch_features: 10000
+batch_submit: 5000
 
 # Обучение на срезах истории
 train_users: 200000
