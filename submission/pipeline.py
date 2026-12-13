@@ -313,6 +313,8 @@ def stage_submit():
                   .join(cat, left_on="anchor_item_id", right_on="item_id", how="left")
                   .join(seg, on=["microcat_id", "region_id"], how="left")
                   .filter(pl.col("item_ids") != pl.col("anchor_item_id"))
+                  .join(ftm.select(["user_id", "item_id"]).unique(),
+                        left_on=["user_id", "item_ids"], right_on=["user_id", "item_id"], how="anti")
                   .group_by("request_id", maintain_order=True).agg(pl.col("item_ids").alias("item_ids")))
             fb.write_parquet(parts / f"p{bi:04d}.parquet")
             continue
@@ -328,23 +330,16 @@ def stage_submit():
          .group_by("request_id", maintain_order=True)
          .agg(pl.col("item_id").head(CFG["top_k"]).alias("item_ids"))
          .write_parquet(parts / f"p{bi:04d}.parquet"))
-    allp = pl.scan_parquet(str(parts / "*.parquet"))
-    # финальная страховка: выкидываем anchor и любые past-ftm из ВСЕХ строк перед записью
-    allp = allp.join(requests.select(["request_id", "anchor_item_id"]), on="request_id", how="left")
-    allp = (allp.explode("item_ids")
-            .filter(pl.col("item_ids") != pl.col("anchor_item_id"))
-            .join(ftm.select(["user_id", "item_id"]).unique().lazy(), how="anti",
-                  left_on=["user_id", "item_ids"], right_on=["user_id", "item_id"])
-            if False else allp)  # user_id недоступен после группировки — делаем ниже
+    allp = pl.scan_parquet(str(parts / "*.parquet")).collect()
     req_u = requests.select(["request_id", "user_id", "anchor_item_id"])
-    allp = (allp.join(req_u, on="request_id", how="left")
-            .with_columns(pl.col("item_ids").list.eval(
-                pl.element().filter(pl.element() != pl.col("anchor_item_id"))))
-            .drop("anchor_item_id"))
     ftm_ui = ftm.select(["user_id", "item_id"]).unique()
-    allp = (allp.explode("item_ids")
-            .join(ftm_ui.lazy(), left_on=["user_id", "item_ids"], right_on=["user_id", "item_id"], how="anti")
-            .group_by("request_id", maintain_order=True).agg(pl.col("item_ids").alias("item_ids")))
+    # финальная страховка (eager): выкидываем anchor и past-ftm из всех строк
+    allp = (allp.join(req_u, on="request_id", how="left")
+            .explode("item_ids")
+            .filter(pl.col("item_ids") != pl.col("anchor_item_id"))
+            .join(ftm_ui, left_on=["user_id", "item_ids"], right_on=["user_id", "item_id"], how="anti")
+            .group_by("request_id", maintain_order=True)
+            .agg(pl.col("item_ids").alias("item_ids")))
     main_ids = set(pl.read_parquet(str(H.REQUESTS))["request_id"].to_list())
     for name, mask in [("answer.csv", pl.col("request_id").is_in(list(main_ids))),
                         ("answer_extra.csv", pl.col("request_id").is_in(ids))]:
