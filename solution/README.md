@@ -1,70 +1,89 @@
-# Avito DS Bootcamp — рекомендации похожих объявлений (i2i)
+# Avito i2i-рекомендации: устройство решения
 
-Задача: для каждого запроса `(user_id, anchor_item_id, anchor_view_offset_us)` из `requests.parquet`
-вывести **до 10 item_id** — объявлений из той же `microcat_id` + `region_id`, что и anchor, исключая сам anchor
-и объявления, по которым покупатель уже писал. Метрика: **NDCG@10** по таргету
-(first_text_message в первые 24 часа после anchor) + бонус **Recall@100** кандидатогенерации.
+Цель: для запроса `(user_id, anchor_item_id, anchor_view_offset_us)` вернуть до 10 `item_id` из той же
+`microcat_id`+`region_id`, исключая anchor и объявления с прошлым first_text_message юзера.
+Метрика: NDCG@10 по таргету (ftm в первые 24ч после anchor), бонус Recall@100.
 
-## Семантика времени (важно, проверено эмпирически)
+## Время и таргет
 
-`event_time_offset_us` отрицательный, сбор = 0, и **меньше offset = позже** (проверено гистограммой ftm вокруг anchor:
-spike при `gap ∈ [-1, 0)`). Поэтому:
-- «до anchor» (все фичи) ⇔ `event_off > anchor_off`
-- таргет (ftm после anchor в пределах 24ч) ⇔ `event_off < anchor_off` и `anchor_off − event_off ≤ 24ч`
+`event_time_offset_us < 0`, сбор = 0, **меньше offset = позже** (проверено: ftm вокруг anchor имеют spike при
+`event_off − anchor_off ∈ [-1,0)ч`). Инварианты:
+- фичи и история — строго до anchor: `event_off > anchor_off`;
+- таргет — `event_off < anchor_off` и `anchor_off − event_off ≤ 86400e6` мкс, event_type = first_text_message;
+- таргет валиден только если item в каталоге, `t.microcat == a.microcat`, `t.region == a.region`, `item != anchor`.
 
-## Запуск (все stages одной командой, кэшятся)
+## ID и dtype (проверено по падениям)
+
+- `request_id` в requests — String (`r_...`); у псевдо-запросов делаем `int_range().cast(pl.String)`, иначе join с артефактами молча даёт 0 совпадений.
+- `item_id` — Int64 везде (кастим обе стороны перед join пар).
+- `user_id` — Int64. Join'ы только через `.lazy()` у LazyFrame-стороны; `sink_parquet` только после `.lazy()`.
+
+## Матрица co-visitation (`stage_cov`)
+
+Зачем: таргет — «написал после просмотра», а прямых пар (anchor→цель) мало (покрытие 0.09 на случайных anchor'ах,
+проверено по сырым парам до top-K). Сила в 2-hop: соседи того, что юзер смотрел до anchor (покрытие 0.48).
+
+Как строим (чанками по 100K юзеров, чтобы не OOM на 103M строк; пары агрегируем на диск):
+1. события фильтруем по каталогу (только активные item), вес события `w = {view:1, favorite:5, ftm:10}`;
+2. сортируем по (user, offset) и берём пары (i, i+k), k=1..2 — окно «сессии»; обе стороны (симметрия: направление
+   внутри пары не важно для похожести);
+3. вес пары `max(w_a, w_b)`, нормируем на `log(1+pop_b)` (популярность соседа, иначе популярное доминирует);
+4. финал стримингом: decay `exp(−gap/τ)` в окнах session (gap≤30мин, τ=15мин) и day (gap≤24ч, τ=6ч),
+   cosine-нормировка на `sqrt(pop_a·pop_b)`, топ-200 соседей на каждый anchor-item → `covisitation.parquet`
+   (`item_id, neighbor_id, score, window`).
+
+Матрица симметричная по построению, поэтому направление времени на неё не влияет.
+
+## Кандидаты (`stage_candidates`) — 5 каналов + RRF, топ-512
+
+На batch из 25K запросов, для каждого канал свой rank по скору внутри запроса, RRF = `Σ 1/(60+rank)`, финальный
+rank по сумме RRF, топ-`n_candidates`:
+- `cov`: соседи anchor из матрицы (score = max(session, day));
+- `2hop`: соседи `u_item` из user_recent (последние 20 айтемов юзера до anchor), агрегируем score по паре;
+- `hist`: сами `u_item` (revisit — 20.7% таргетов юзер уже видел/фавил до anchor);
+- `pop`: топ-512 по `pop` внутри (microcat, region);
+- `loc`: топ-100 по `pop` внутри (microcat, region, **location_id**) — 83.5% таргетов в той же location, что anchor.
+
+Фильтры каналов: item в каталоге, сегмент совпадает с anchor, `item != anchor`.
+
+## Фичи (`stage_features`), строго до anchor
+
+`cov_score, cs, cd, rrf, source(cat), pop_at_anchor, n_events_at_anchor, user_viewed, user_faved, same_location`.
+- `pop_at_anchor/n_events_at_anchor` — из почасовых бакетов `item_time_stats` (cum_sum по bucket ≤ bucket(anchor)) —
+  популярность на момент anchor, без ликажа;
+- `user_viewed/user_faved` — из `hist_req` событий юзера с `event_off > anchor_off`;
+- `same_location` — location_id кандидата == location_id anchor.
+
+## Обучение (`stage_train`)
+
+Псевдо-запросы из истории (2M случайных view как anchor; на реальных requests наблюдаемых таргетов единицы).
+Labels graded: 2 = ftm-цель, 1 = любое другое действие в 24ч после anchor (больше позитива, aux-сигнал).
+CatBoost YetiRank, cat_features=["source"], time split (val = последние 20% по offset), subsample 400K запросов.
+Метрика: NDCG@10 на бинарном таргете (per-query mean, IDCG = min(10, |R_q|)).
+
+## Submit (`stage_submit`)
+
+Скорим `features.parquet` реальных запросов моделью, `anti`-join с `user_ftm` (прошлые контакты), топ-10 по score →
+`answer.csv` (только id из requests) и `answer_extra.csv` (все 539K).
+
+## Проверки (что валидируем)
+
+1. Smoke (быстро, 50K anchor'ов за последние 6ч): доля запросов с таргетом ~10%, Recall@100 каналов ~0.29 vs
+   pop-бейзлайн ~0.11, NDCG@10 каналов > pop-бейзлайна.
+2. В train: `positives` — тысячи (при 400K псевдо ~14K), иначе лейблы не стыкуются (проверка: пересечение
+   request_id и парное попадание таргетов в кандидаты).
+3. Направление времени: гистограмма `event_off − anchor_off` для ftm (spike на [-1,0)).
+4. Submit: 31 038 строк в answer.csv, 10 id на строку (кроме редких), все id валидны/в каталоге/в сегменте/не anchor/без past ftm.
+
+## Запуск
 
 ```bash
-cd solution
-pip install -r ../requirements.txt        # polars, catboost, pyyaml
-python run.py all                         # cov → candidates → features → train → submit
-# или по стадиям: python run.py cov | candidates | features | train | submit
+cd solution && pip install -r ../requirements.txt && python run.py all
 ```
+Конфиг: `config.yaml`. Артефакты кэшируются в `../artifacts/`.
 
-Все гиперпараметры — в `config.yaml` (сид фиксирован = 42). Артефакты — в `../artifacts/`.
-Выход: `../submissions/answer.csv` (31 038 запросов, Stepik) и `answer_extra.csv` (539 098).
+## Прод (на уровне этого решения)
 
-## Пайплайн по шагам
-
-1. **`stage_cov`** — co-visitation матрица по всей истории чанками по 100K юзеров (пары на диск, финальный
-   group_by стримингом): пары событий одного юзера с разрывом ≤ окна, вес `max(w_view=1, w_fav=5, w_ftm=10) × exp(−gap/τ)`,
-   симметричные пары, cosine-нормировка, топ-200 соседей на anchor-айтем, окна session(30мин)/day(24ч).
-2. **`stage_candidates`** — 5 каналов на запрос, объединение через **RRF** (`1/(60+rank)`), топ-`n_candidates=512`:
-   `cov` (соседи anchor), `2hop` (соседи последних 20 айтемов юзера до anchor), `hist` (сами айтемы истории),
-   `pop` (топ популярных в сегменте microcat+region), `loc` (топ популярных в той же `location_id` —
-   по данным топ-решений, 83.5% таргетов в той же локации, что anchor).
-   Фильтры: активный каталог, тот же сегмент, не anchor.
-3. **`stage_features`** — фичи пары (request, candidate) **строго до anchor**: cov-скоры, rrf, source,
-   `pop_at_anchor`/`n_events_at_anchor` (кумулятивная популярность до часа anchor), `user_viewed`/`user_faved`,
-   `same_location`.
-4. **`stage_train`** — обучение CatBoost (YetiRank) на **псевдо-запросах из истории** (2M случайных view как anchor;
-   на реальных requests наблюдаемых таргетов мало). Graded labels: 2 = ftm-цель, 1 = любое действие за 24ч после anchor
-   (aux-task, как у топ-решений). Time split: val = последние 20% по времени. Метрика: NDCG@10 на бинарном таргете.
-5. **`stage_submit`** — скорим кандидатов реальных запросов, исключаем прошлые ftm юзера, берём топ-10 → `answer.csv`.
-
-## Валидация
-
-- Offline: псевдо-val (time split) + smoke-чек на срезе «последние 6ч» (как реальные requests): Recall@100 каналов
-  ~0.29 vs pop-бейзлайн 0.11.
-- Наш локальный NDCG завышен относительно Stepik (частично из-за того, что cov-матрица на псевдо содержит «будущее»);
-  по опыту reference-решений (0.167–0.187 на Stepik при локальных 0.17–0.22) наш ожидаемый скор — около **0.15–0.17**.
-
-## Что взято из топовых решений (Stepik ~0.167–0.187)
-
-- пул кандидатов до 500–512 (у них Recall@500 = 0.68, Recall@100 = 0.57) → у нас 512
-- RRF-объединение каналов вместо жёстких приоритетов
-- aux-таргет «любое действие за 24ч» naast ftm
-- location-level канал (83.5% целей в той же location)
-- валидация дневными срезами / «последние 6ч» вместо случайных anchor'ов
-- их EDA: ~40% таргетов — новые объявления без событий (потолок Recall ≈ 0.59), 33% запросов — юзеры без истории
-  в сегменте (у нас pop-fallback)
-
-## Как в проде (на нашем уровне)
-
-- **Офлайн (пакетно, раз в час/день):** пересчёт cov-матрицы, user_recent, item_time_stats, seg/loc топов →
-  артефакты в хранилище (у нас `artifacts/`).
-- **Онлайн (на запрос):** взять готовые топ-списки каналов, добавить свежие действия юзера, фильтры
-  (активность, сегмент, past ftm), RRF → топ-512, скоринг CatBoost → топ-10, повторная проверка доступности
-  (замена снятых следующими по скору).
-- **Cold start:** новый юзер → pop/loc канал; новый anchor → nl (nearline) вариант матрицы.
-- **Мониторинг:** доля пустых/коротких выдач, покрытие каналов, PSI фичей, A/B по first_text_message.
+Офлайн-пакетно (раз в час): cov-матрица, user_recent, item_time_stats, seg/loc топы. Онлайн на запрос: каналы →
+RRF → топ-512 → CatBoost → топ-10 → повторная проверка активности и past-ftm (замена снятых). Cold start: pop/loc.
+Мониторинг: доля коротких выдач, покрытие каналов, PSI фичей, A/B по first_text_message.
