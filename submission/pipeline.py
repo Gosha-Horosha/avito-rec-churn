@@ -79,7 +79,11 @@ def stage_cov():
 def _user_recent(requests, path):
     """Последние N айтемов юзера строго до anchor. Кэш на набор запросов (иначе коллизия кэша)."""
     if path.exists():
-        return pl.scan_parquet(str(path))
+        lf = pl.scan_parquet(str(path))
+        cols = lf.collect_schema().names()
+        if "u" in cols and "u_item" not in cols:  # старый кэш
+            lf = lf.rename({"u": "u_item"})
+        return lf
     (pl.scan_parquet(str(H.HISTORY)).select(["user_id", "item_id", "event_time_offset_us"])
      .join(requests.select(["request_id", "user_id", "anchor_view_offset_us"]).lazy(), on="user_id")
      .filter(pl.col("event_time_offset_us") > pl.col("anchor_view_offset_us"))  # до anchor: offset больше
