@@ -293,7 +293,7 @@ def stage_submit():
     if not feat.exists():
         stage_features(requests, cand, feat)
     ids = requests["request_id"].to_list()
-    B = CFG["batch_requests"]
+    B = CFG.get("batch_submit", 5_000)  # submit легче по памяти: батч меньше
     parts = ART / "sub_parts"; parts.mkdir(exist_ok=True)
     for f in parts.glob("*.parquet"):
         f.unlink()
