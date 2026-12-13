@@ -27,7 +27,7 @@ batch_features: 10000
 # Обучение
 pseudo_users: 200000
 pseudo_anchors: 2000000
-max_train_requests: 400000
+max_train_requests: 100000
 val_frac: 0.2
 seed: 42
 catboost:
