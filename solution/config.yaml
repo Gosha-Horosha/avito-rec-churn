@@ -1,0 +1,41 @@
+# Пути
+data_dir: ../public_dataset
+artifacts_dir: ../artifacts
+submissions_dir: ../submissions
+
+# Данные/таргет (меньше offset = позже; до anchor: event_off > anchor_off)
+target_window_us: 86400000000   # 24ч
+
+# Co-visitation
+cov_user_chunk: 100000
+pair_skip: 2
+topk_neighbors: 200
+windows:
+  session: {gap_us: 1800000000, tau_us: 900000000}    # 30 мин
+  day:     {gap_us: 86400000000, tau_us: 21600000000} # 24ч, tau=6ч
+
+# Кандидаты (RRF, 5 каналов: cov/2hop/hist/pop/loc)
+n_candidates: 512
+rrf_k: 60
+user_hist_items: 20
+segment_pop_top: 512
+batch_candidates: 25000
+
+# Фичи
+batch_features: 10000
+
+# Обучение
+pseudo_users: 200000
+pseudo_anchors: 2000000
+max_train_requests: 400000
+val_frac: 0.2
+seed: 42
+catboost:
+  iterations: 300
+  learning_rate: 0.1
+  depth: 6
+  loss: YetiRank
+  early_stopping_rounds: 50
+
+# Submit
+top_k: 10
