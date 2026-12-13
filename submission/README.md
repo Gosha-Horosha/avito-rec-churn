@@ -7,6 +7,7 @@ submission/
 ├── helpers.py     # загрузка данных, таргеты, метрики NDCG/Recall
 ├── pipeline.py    # стадии: cov → кандидаты → фичи → обучение → submit
 ├── run.ipynb      # тонкий запуск: конфиг из yaml, затем стадии по клеткам
+├── pipeline_full.ipynb  # полный ноутбук с EDA и всеми функциями inline (для разбора)
 └── requirements.txt
 ```
 
