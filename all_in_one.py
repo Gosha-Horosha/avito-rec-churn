@@ -14,8 +14,8 @@ all_in_one.py — единый файл пайплайна Avito Bootcamp i2i (�
 Данные: public_dataset/{catalog,history,requests,requests_extra}.parquet
 Артефакты: artifacts/, сабмиты: submissions/
 
-Анти-ликаж: offset = t_event - t_collect (отрицательный, сбор = 0), значит БОЛЬШЕ offset = ПОЗЖЕ.
-Событие до anchor (раньше) <=> event_time_offset_us < anchor_view_offset_us.
+Анти-ликаж: offset отрицательный (сбор = 0), чем МЕНЬШЕ offset, тем ПОЗЖЕ событие (проверено эмпирически, клетка 0.6).
+Событие до anchor (раньше) <=> event_time_offset_us > anchor_view_offset_us.
 Таргет (только для оценки/обучения): first_text_message в первые 24ч после anchor.
 """
 import argparse
@@ -103,8 +103,8 @@ def load_targets(requests: pl.DataFrame, segment_filter: bool = True) -> pl.Data
     )
     j = requests.join(ftm, on="user_id", how="left")
     in_window = j.filter(
-        (pl.col("event_time_offset_us") > pl.col("anchor_view_offset_us"))
-        & (pl.col("event_time_offset_us") - pl.col("anchor_view_offset_us") <= TARGET_WINDOW_US)
+        (pl.col("event_time_offset_us") < pl.col("anchor_view_offset_us"))
+        & (pl.col("anchor_view_offset_us") - pl.col("event_time_offset_us") <= TARGET_WINDOW_US)
     ).select("request_id", "anchor_item_id", "item_id")
 
     if not segment_filter:
@@ -319,7 +319,7 @@ def diag() -> None:
         pl.scan_parquet(HISTORY)
         .select(["user_id", "item_id", "event_time_offset_us"])
         .join(requests.select(["request_id", "user_id", "anchor_view_offset_us"]).lazy(), on="user_id")
-        .filter(pl.col("event_time_offset_us") < pl.col("anchor_view_offset_us"))
+        .filter(pl.col("event_time_offset_us") > pl.col("anchor_view_offset_us"))
         .select("request_id", "user_id", "item_id")
         .unique()
         .collect()
@@ -444,15 +444,15 @@ def stage_covisitation(user_chunk: int = 100_000) -> None:
 
 def _build_user_recent(requests: pl.DataFrame, path: Path = USER_RECENT) -> pl.LazyFrame:
     """(request_id, u_item) — последние USER_HIST_ITEMS айтемов юзера строго ДО anchor.
-    offset больше = событие позже; сортируем по offset по убыванию и берём head = самые поздние."""
+    offset меньше = событие позже; сортируем по offset по возрастанию и берём head = самые поздние."""
     if path.exists():
         return pl.scan_parquet(str(path))
     req_u = requests.select(["request_id", "user_id", "anchor_view_offset_us"])
     (pl.scan_parquet(HISTORY)
      .select(["user_id", "item_id", "event_time_offset_us"])
      .join(req_u.lazy(), on="user_id")
-     .filter(pl.col("event_time_offset_us") < pl.col("anchor_view_offset_us"))
-     .sort(["request_id", "event_time_offset_us"], descending=[False, True])
+     .filter(pl.col("event_time_offset_us") > pl.col("anchor_view_offset_us"))
+     .sort(["request_id", "event_time_offset_us"])
      .group_by("request_id", maintain_order=True)
      .agg(pl.col("item_id").head(USER_HIST_ITEMS).alias("u_item"))
      .explode("u_item")
@@ -685,7 +685,7 @@ def stage_features(requests: pl.DataFrame, candidates_path: Path = CANDIDATES,
         uh = (pl.scan_parquet(str(hist_req_path))
               .filter(pl.col("user_id").is_in(cb["user_id"].unique().to_list()))
               .join(pairs.lazy(), on=["user_id", "item_id"], how="inner")
-              .filter(pl.col("event_time_offset_us") < pl.col("anchor_view_offset_us"))
+              .filter(pl.col("event_time_offset_us") > pl.col("anchor_view_offset_us"))
               .group_by(["request_id", "item_id"])
               .agg((pl.col("event_type") == "view").any().alias("user_viewed"),
                    (pl.col("event_type") == "favorite").any().alias("user_faved"))
@@ -760,8 +760,8 @@ def stage_train(requests: pl.DataFrame, features_path: Path = FEATURES,
     print(f"positives: {feats['label'].sum():,} / {feats.height:,}", flush=True)
 
     if split == "time":
-        # больше offset = позже: val = самые поздние val_frac запросов
-        ordered = requests.sort("anchor_view_offset_us", descending=True)["request_id"].to_list()
+        # меньше offset = позже: val = самые поздние val_frac запросов
+        ordered = requests.sort("anchor_view_offset_us", descending=False)["request_id"].to_list()
         n_val = int(len(ordered) * val_frac)
         val_ids = set(ordered[:n_val])
     else:
